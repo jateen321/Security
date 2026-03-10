@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>IDS - Intrusion Detection System</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <link
+        href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Inter:wght@400;500;600;700&display=swap"
+        rel="stylesheet">
+</head>
+
+<body>
+    <div class="container">
+        <!-- Header -->
+        <header class="header">
+            <div class="header-left">
+                <div class="shield-icon">&#x1F6E1;</div>
+                <div>
+                    <h1>Neural Network IDS</h1>
+                    <p class="header-sub">Real-Time Intrusion Detection System | PyTorch + NSL-KDD</p>
+                </div>
+            </div>
+            <div class="header-right">
+                <span class="badge live-badge">
+                    <span class="live-dot"></span> MONITORING
+                </span>
+                <span id="uptime" class="uptime">00:00:00</span>
+                <a href="/api/export" class="export-btn" title="Export CSV">Export</a>
+            </div>
+        </header>
+
+        <!-- Threat Level Bar -->
+        <div class="threat-bar" id="threat-bar">
+            <div class="threat-bar-inner">
+                <span class="threat-label">THREAT LEVEL</span>
+                <span class="threat-status" id="threat-status">NOMINAL</span>
+                <div class="threat-meter">
+                    <div class="threat-fill" id="threat-fill" style="width: 0%"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Stats Cards -->
+        <div class="stats-grid">
+            <div class="stat-card">
+                <div class="stat-icon">&#x1F4E1;</div>
+                <div class="stat-content">
+                    <div class="stat-label">Total Connections</div>
+                    <div class="stat-value" id="total-connections">0</div>
+                </div>
+            </div>
+            <div class="stat-card card-danger">
+                <div class="stat-icon">&#x26A0;</div>
+                <div class="stat-content">
+                    <div class="stat-label">Threats Detected</div>
+                    <div class="stat-value" id="attacks-detected">0</div>
+                </div>
+            </div>
+            <div class="stat-card card-warning">
+                <div class="stat-icon">&#x1F4CA;</div>
+                <div class="stat-content">
+                    <div class="stat-label">Alert Rate</div>
+                    <div class="stat-value" id="alert-rate">0%</div>
+                </div>
+            </div>
+            <div class="stat-card card-success">
+                <div class="stat-icon">&#x2705;</div>
+                <div class="stat-content">
+                    <div class="stat-label">Clean Traffic</div>
+                    <div class="stat-value" id="normal-count">0</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Severity & Distribution Row -->
+        <div class="two-col">
+            <!-- Severity Breakdown -->
+            <div class="panel">
+                <h2 class="panel-title">Severity Breakdown</h2>
+                <div class="severity-grid">
+                    <div class="severity-item sev-critical">
+                        <span class="sev-badge">CRITICAL</span>
+                        <span class="sev-count" id="sev-CRITICAL">0</span>
+                    </div>
+                    <div class="severity-item sev-high">
+                        <span class="sev-badge">HIGH</span>
+                        <span class="sev-count" id="sev-HIGH">0</span>
+                    </div>
+                    <div class="severity-item sev-medium">
+                        <span class="sev-badge">MEDIUM</span>
+                        <span class="sev-count" id="sev-MEDIUM">0</span>
+                    </div>
+                    <div class="severity-item sev-info">
+                        <span class="sev-badge">INFO</span>
+                        <span class="sev-count" id="sev-INFO">0</span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Attack Distribution -->
+            <div class="panel">
+                <h2 class="panel-title">Attack Classification</h2>
+                <div class="distribution-grid" id="distribution">
+                    <div class="dist-item">
+                        <span class="dist-label">DoS</span>
+                        <div class="dist-bar-bg">
+                            <div class="dist-bar dos-bar" id="bar-DoS" style="width:0%"></div>
+                        </div>
+                        <span class="dist-count" id="count-DoS">0</span>
+                    </div>
+                    <div class="dist-item">
+                        <span class="dist-label">Probe</span>
+                        <div class="dist-bar-bg">
+                            <div class="dist-bar probe-bar" id="bar-Probe" style="width:0%"></div>
+                        </div>
+                        <span class="dist-count" id="count-Probe">0</span>
+                    </div>
+                    <div class="dist-item">
+                        <span class="dist-label">R2L</span>
+                        <div class="dist-bar-bg">
+                            <div class="dist-bar r2l-bar" id="bar-R2L" style="width:0%"></div>
+                        </div>
+                        <span class="dist-count" id="count-R2L">0</span>
+                    </div>
+                    <div class="dist-item">
+                        <span class="dist-label">U2R</span>
+                        <div class="dist-bar-bg">
+                            <div class="dist-bar u2r-bar" id="bar-U2R" style="width:0%"></div>
+                        </div>
+                        <span class="dist-count" id="count-U2R">0</span>
+                    </div>
+                    <div class="dist-item">
+                        <span class="dist-label">Normal</span>
+                        <div class="dist-bar-bg">
+                            <div class="dist-bar normal-bar" id="bar-Normal" style="width:0%"></div>
+                        </div>
+                        <span class="dist-count" id="count-Normal">0</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Live Traffic Table -->
+        <div class="panel">
+            <h2 class="panel-title">Live Traffic Monitor</h2>
+            <div class="table-wrapper">
+                <table class="traffic-table">
+                    <thead>
+                        <tr>
+                            <th>Time</th>
+                            <th>Source</th>
+                            <th>Destination</th>
+                            <th>Protocol</th>
+                            <th>Service</th>
+                            <th>Bytes (S/D)</th>
+                            <th>Severity</th>
+                            <th>Classification</th>
+                            <th>Confidence</th>
+                        </tr>
+                    </thead>
+                    <tbody id="traffic-body">
+                        <tr class="empty-row">
+                            <td colspan="9">Waiting for network connections...</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- Alerts + MITRE Row -->
+        <div class="two-col">
+            <!-- Recent Alerts -->
+            <div class="panel alert-panel">
+                <h2 class="panel-title">Threat Alerts</h2>
+                <div id="alerts-container" class="alerts-container">
+                    <div class="empty-alerts">System monitoring active. No threats detected.</div>
+                </div>
+            </div>
+
+            <!-- Top IPs -->
+            <div class="panel">
+                <h2 class="panel-title">Top Communicators</h2>
+                <div class="ip-section">
+                    <h3 class="ip-title">Top Sources</h3>
+                    <div id="top-sources" class="ip-list">
+                        <span class="ip-empty">Collecting data...</span>
+                    </div>
+                </div>
+                <div class="ip-section">
+                    <h3 class="ip-title">Top Destinations</h3>
+                    <div id="top-destinations" class="ip-list">
+                        <span class="ip-empty">Collecting data...</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- MITRE ATT&CK Panel (shown on click) -->
+        <div id="mitre-modal" class="modal hidden">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h2>MITRE ATT&CK Intelligence</h2>
+                    <button onclick="closeMitre()" class="modal-close">&times;</button>
+                </div>
+                <div id="mitre-body" class="modal-body"></div>
+            </div>
+        </div>
+
+        <!-- Footer -->
+        <footer class="footer">
+            <span>Neural Network IDS v2.0 | PyTorch + NSL-KDD | MITRE ATT&CK Mapped</span>
+            <span>Built for real-time network threat detection</span>
+        </footer>
+    </div>
+
+    <script>
+        const evtSource = new EventSource('/stream');
+        const trafficBody = document.getElementById('traffic-body');
+        const alertsContainer = document.getElementById('alerts-container');
+
+        const classColors = {
+            'Normal': '#22c55e', 'DoS': '#ef4444', 'Probe': '#f97316',
+            'R2L': '#ec4899', 'U2R': '#a855f7'
+        };
+        const sevColors = {
+            'CRITICAL': '#dc2626', 'HIGH': '#ef4444', 'MEDIUM': '#f97316', 'INFO': '#22c55e'
+        };
+
+        // ── SSE handler ────────────────────────────────────────────────
+        evtSource.onmessage = function (event) {
+            const d = JSON.parse(event.data);
+
+            const emptyRow = trafficBody.querySelector('.empty-row');
+            if (emptyRow) emptyRow.remove();
+
+            const row = document.createElement('tr');
+            row.className = d.is_attack ? 'attack-row' : 'normal-row';
+            row.innerHTML = `
+                <td class="mono">${d.timestamp}</td>
+                <td class="mono">${d.src_ip}<span class="port">:${d.src_port}</span></td>
+                <td class="mono">${d.dst_ip}<span class="port">:${d.dst_port}</span></td>
+                <td>${d.protocol.toUpperCase()}</td>
+                <td>${d.service}</td>
+                <td class="mono">${formatBytes(d.src_bytes)} / ${formatBytes(d.dst_bytes)}</td>
+                <td><span class="sev-tag" style="background:${sevColors[d.severity_level] || '#666'}">${d.severity_level}</span></td>
+                <td>
+                    <span class="class-badge" style="background:${classColors[d.predicted_class]}">${d.predicted_class}</span>
+                    ${d.is_attack ? `<button class="mitre-btn" onclick="showMitre('${d.predicted_class}')">ATT&CK</button>` : ''}
+                </td>
+                <td class="mono">${(d.confidence * 100).toFixed(1)}%</td>
+            `;
+            trafficBody.insertBefore(row, trafficBody.firstChild);
+            while (trafficBody.children.length > 100) trafficBody.removeChild(trafficBody.lastChild);
+            row.style.animation = 'fadeIn 0.3s ease';
+
+            // Alerts
+            if (d.is_attack) {
+                const emptyAlerts = alertsContainer.querySelector('.empty-alerts');
+                if (emptyAlerts) emptyAlerts.remove();
+
+                const alert = document.createElement('div');
+                alert.className = 'alert-item';
+                alert.style.borderLeftColor = sevColors[d.severity_level];
+                alert.innerHTML = `
+                    <div class="alert-header">
+                        <div class="alert-left">
+                            <span class="sev-tag small" style="background:${sevColors[d.severity_level]}">${d.severity_level}</span>
+                            <span class="alert-class" style="color:${classColors[d.predicted_class]}">${d.predicted_class}</span>
+                        </div>
+                        <span class="alert-time">${d.timestamp}</span>
+                    </div>
+                    <div class="alert-detail">
+                        ${d.src_ip}:${d.src_port} &rarr; ${d.dst_ip}:${d.dst_port}
+                    </div>
+                    <div class="alert-meta">
+                        <span>${d.service.toUpperCase()}</span>
+                        <span>${(d.confidence * 100).toFixed(1)}% conf</span>
+                        <span class="mitre-ref" onclick="showMitre('${d.predicted_class}')">${d.mitre_technique}</span>
+                    </div>
+                `;
+                alertsContainer.insertBefore(alert, alertsContainer.firstChild);
+                while (alertsContainer.children.length > 20) alertsContainer.removeChild(alertsContainer.lastChild);
+            }
+        };
+
+        // ── Stats polling ──────────────────────────────────────────────
+        function updateStats() {
+            fetch('/api/stats').then(r => r.json()).then(data => {
+                document.getElementById('total-connections').textContent = data.total_connections.toLocaleString();
+                document.getElementById('attacks-detected').textContent = data.attacks_detected.toLocaleString();
+                document.getElementById('alert-rate').textContent = data.alert_rate + '%';
+                document.getElementById('normal-count').textContent = (data.class_counts['Normal'] || 0).toLocaleString();
+
+                // Severity counts
+                ['CRITICAL', 'HIGH', 'MEDIUM', 'INFO'].forEach(s => {
+                    const el = document.getElementById('sev-' + s);
+                    if (el) el.textContent = (data.severity_counts[s] || 0).toLocaleString();
+                });
+
+                // Distribution bars
+                const total = Math.max(data.total_connections, 1);
+                ['DoS', 'Probe', 'R2L', 'U2R', 'Normal'].forEach(cls => {
+                    const count = data.class_counts[cls] || 0;
+                    const pct = Math.min((count / total * 100), 100).toFixed(1);
+                    const bar = document.getElementById('bar-' + cls);
+                    const countEl = document.getElementById('count-' + cls);
+                    if (bar) bar.style.width = pct + '%';
+                    if (countEl) countEl.textContent = count;
+                });
+
+                // Threat level meter
+                const threatPct = data.alert_rate;
+                const fill = document.getElementById('threat-fill');
+                const status = document.getElementById('threat-status');
+                const bar = document.getElementById('threat-bar');
+                fill.style.width = Math.min(threatPct, 100) + '%';
+                if (threatPct > 50) {
+                    status.textContent = 'CRITICAL'; fill.style.background = '#dc2626';
+                    bar.className = 'threat-bar threat-critical';
+                } else if (threatPct > 25) {
+                    status.textContent = 'ELEVATED'; fill.style.background = '#ef4444';
+                    bar.className = 'threat-bar threat-elevated';
+                } else if (threatPct > 10) {
+                    status.textContent = 'GUARDED'; fill.style.background = '#f97316';
+                    bar.className = 'threat-bar threat-guarded';
+                } else {
+                    status.textContent = 'NOMINAL'; fill.style.background = '#22c55e';
+                    bar.className = 'threat-bar';
+                }
+
+                // Uptime
+                const secs = data.uptime_seconds;
+                const h = Math.floor(secs / 3600);
+                const m = Math.floor((secs % 3600) / 60);
+                const s2 = secs % 60;
+                document.getElementById('uptime').textContent =
+                    `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s2).padStart(2, '0')}`;
+
+                // Top IPs
+                updateIpList('top-sources', data.top_sources);
+                updateIpList('top-destinations', data.top_destinations);
+
+            }).catch(() => { });
+        }
+
+        function updateIpList(id, items) {
+            const container = document.getElementById(id);
+            if (!items || items.length === 0) return;
+            container.innerHTML = items.map(([ip, count]) =>
+                `<div class="ip-item"><span class="mono">${ip}</span><span class="ip-count">${count}</span></div>`
+            ).join('');
+        }
+
+        // ── MITRE modal ────────────────────────────────────────────────
+        function showMitre(cls) {
+            fetch('/api/mitre/' + cls).then(r => r.json()).then(data => {
+                document.getElementById('mitre-body').innerHTML = `
+                    <div class="mitre-grid">
+                        <div class="mitre-field"><label>Tactic</label><span>${data.tactic}</span></div>
+                        <div class="mitre-field"><label>Technique</label><span>${data.technique}</span></div>
+                        <div class="mitre-field full"><label>Description</label><p>${data.description}</p></div>
+                        <div class="mitre-field full"><label>Sub-Techniques</label>
+                            <ul>${data.sub_techniques.map(t => `<li>${t}</li>`).join('')}</ul>
+                        </div>
+                        <div class="mitre-field full"><label>Recommended Mitigation</label><p>${data.mitigation}</p></div>
+                    </div>
+                `;
+                document.getElementById('mitre-modal').classList.remove('hidden');
+            });
+        }
+        function closeMitre() { document.getElementById('mitre-modal').classList.add('hidden'); }
+
+        // ── Helpers ────────────────────────────────────────────────────
+        function formatBytes(b) {
+            if (b < 1024) return b + 'B';
+            if (b < 1048576) return (b / 1024).toFixed(1) + 'K';
+            return (b / 1048576).toFixed(1) + 'M';
+        }
+
+        setInterval(updateStats, 2000);
+        updateStats();
+    </script>
+</body>
+
+</html>

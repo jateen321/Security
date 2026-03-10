@@ -1,0 +1,133 @@
+{
+  "timestamp": "2026-03-08T12:32:56.659950",
+  "total_tests": 15,
+  "total_correct": 10,
+  "accuracy": 0.6667,
+  "per_class": {
+    "DoS": {
+      "tests": 3,
+      "detected": 3,
+      "rate": 1.0,
+      "details": [
+        {
+          "name": "SYN Flood (Neptune)",
+          "predicted": "DoS",
+          "confidence": 0.9981879591941833,
+          "correct": true
+        },
+        {
+          "name": "Smurf (ICMP Flood)",
+          "predicted": "DoS",
+          "confidence": 1.0,
+          "correct": true
+        },
+        {
+          "name": "Land Attack",
+          "predicted": "DoS",
+          "confidence": 0.6393253207206726,
+          "correct": true
+        }
+      ]
+    },
+    "Probe": {
+      "tests": 3,
+      "detected": 2,
+      "rate": 0.6667,
+      "details": [
+        {
+          "name": "Port Scan (nmap SYN)",
+          "predicted": "Probe",
+          "confidence": 0.9999996423721313,
+          "correct": true
+        },
+        {
+          "name": "Host Sweep (ipsweep)",
+          "predicted": "Probe",
+          "confidence": 0.9999991655349731,
+          "correct": true
+        },
+        {
+          "name": "Service Enumeration (satan)",
+          "predicted": "DoS",
+          "confidence": 0.9939582347869873,
+          "correct": false
+        }
+      ]
+    },
+    "R2L": {
+      "tests": 3,
+      "detected": 1,
+      "rate": 0.3333,
+      "details": [
+        {
+          "name": "FTP Brute Force (guess_passwd)",
+          "predicted": "Normal",
+          "confidence": 1.0,
+          "correct": false
+        },
+        {
+          "name": "FTP Unauthorized Write (ftp_write)",
+          "predicted": "R2L",
+          "confidence": 0.9976856708526611,
+          "correct": true
+        },
+        {
+          "name": "PHF Web Exploit",
+          "predicted": "Normal",
+          "confidence": 1.0,
+          "correct": false
+        }
+      ]
+    },
+    "U2R": {
+      "tests": 3,
+      "detected": 1,
+      "rate": 0.3333,
+      "details": [
+        {
+          "name": "Buffer Overflow (telnet)",
+          "predicted": "U2R",
+          "confidence": 0.927092969417572,
+          "correct": true
+        },
+        {
+          "name": "Rootkit (su privilege escalation)",
+          "predicted": "R2L",
+          "confidence": 0.9941635727882385,
+          "correct": false
+        },
+        {
+          "name": "Perl Privilege Escalation",
+          "predicted": "Normal",
+          "confidence": 1.0,
+          "correct": false
+        }
+      ]
+    },
+    "Normal": {
+      "tests": 3,
+      "detected": 3,
+      "rate": 1.0,
+      "details": [
+        {
+          "name": "Normal HTTP Browsing",
+          "predicted": "Normal",
+          "confidence": 0.9999945163726807,
+          "correct": true
+        },
+        {
+          "name": "Normal DNS Query",
+          "predicted": "Normal",
+          "confidence": 1.0,
+          "correct": true
+        },
+        {
+          "name": "Normal SSH Session",
+          "predicted": "Normal",
+          "confidence": 0.9998527765274048,
+          "correct": true
+        }
+      ]
+    }
+  }
+}
