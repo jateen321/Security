@@ -1,10 +1,28 @@
-./venv
+# Environments
+venv/
+.env
 
-./saved_model
+# MacOS
+.DS_Store
 
-./logs
+# IDEs
+.vscode/
+.idea/
 
-./__pycache__
+# Python Cache
+__pycache__/
+*.py[cod]
+*$py.class
 
-./.vscode
+# Project specific data and artifacts
+data/
+saved_model/
+logs/
+results/
 
+# Model Files
+*.pth
+*.pkl
+
+# Generated Exports
+*.csv
