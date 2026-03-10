@@ -1,0 +1,7 @@
+./venv
+
+./saved_model
+
+./logs
+
+./__pycache__
