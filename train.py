@@ -2,19 +2,21 @@
 Train the Intrusion Detection System neural network on the NSL-KDD dataset.
 
 Improvements over baseline:
+  - Live profile excludes 13 unobservable NSL-KDD content/session fields
   - SMOTE oversampling for minority classes (R2L, U2R)
   - Class-weighted CrossEntropyLoss
   - Cosine Annealing LR scheduler
   - Early stopping based on validation loss
 
 Usage:
-    python train.py
+    python train.py --feature-profile live
 
 Outputs:
     - Saved model  → saved_model/ids_model.pth
     - Training plot → results/training_history.png
 """
 
+import argparse
 import os
 
 import numpy as np
@@ -30,6 +32,7 @@ import matplotlib.pyplot as plt
 
 from preprocess import load_and_preprocess
 from model import build_model
+from feature_schema import DEFAULT_FEATURE_PROFILE, FEATURE_PROFILES
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(BASE_DIR, "saved_model")
@@ -144,7 +147,7 @@ def validate(model, loader, criterion):
     return total_loss / total, correct / total
 
 
-def main():
+def main(feature_profile=DEFAULT_FEATURE_PROFILE):
     set_seed(SEED)
 
     # ── 1. Preprocess ────────────────────────────────────────────────
@@ -152,7 +155,7 @@ def main():
     print("  Intrusion Detection System — Training (PyTorch)")
     print("=" * 60)
     print(f"  Device: {DEVICE}")
-    X_train, X_test, y_train, y_test = load_and_preprocess()
+    X_train, X_test, y_train, y_test = load_and_preprocess(feature_profile)
 
     # y_train / y_test are one-hot → convert to class indices for CrossEntropyLoss
     y_train_idx = np.argmax(y_train, axis=1)
@@ -265,6 +268,7 @@ def main():
         "model_state_dict": model.state_dict(),
         "input_dim": input_dim,
         "num_classes": num_classes,
+        "feature_profile": feature_profile,
     }, model_path)
     print(f"\nModel saved to {model_path}")
 
@@ -284,4 +288,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Train the NSL-KDD IDS model.")
+    parser.add_argument(
+        "--feature-profile",
+        choices=sorted(FEATURE_PROFILES),
+        default=DEFAULT_FEATURE_PROFILE,
+        help="live excludes content fields unavailable to runtime sensors",
+    )
+    main(parser.parse_args().feature_profile)

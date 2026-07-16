@@ -181,11 +181,7 @@ def main():
     print("  Intrusion Detection System — Evaluation (PyTorch)")
     print("=" * 60)
 
-    # ── 1. Load data ─────────────────────────────────────────────────
-    _, X_test, _, y_test = load_and_preprocess()
-    y_true = np.argmax(y_test, axis=1)
-
-    # ── 2. Load model ────────────────────────────────────────────────
+    # ── 1. Load model metadata ───────────────────────────────────────
     model_path = os.path.join(MODEL_DIR, "ids_model.pth")
     if not os.path.exists(model_path):
         raise FileNotFoundError(
@@ -193,6 +189,15 @@ def main():
         )
 
     checkpoint = torch.load(model_path, map_location=DEVICE, weights_only=False)
+    # Checkpoints created before feature profiles used all 41 fields.
+    feature_profile = checkpoint.get("feature_profile", "full")
+
+    # ── 2. Load data using the model's training-time feature contract ─
+    _, X_test, _, y_test = load_and_preprocess(
+        feature_profile, persist_artifacts=False
+    )
+    y_true = np.argmax(y_test, axis=1)
+
     model = build_model(checkpoint["input_dim"], checkpoint["num_classes"])
     model.load_state_dict(checkpoint["model_state_dict"])
     model.to(DEVICE)
@@ -226,6 +231,7 @@ def main():
     # ── 4. Metrics ───────────────────────────────────────────────────
     accuracy = accuracy_score(y_true, y_pred)
     print(f"\nOverall Test Accuracy: {accuracy:.4f}  ({accuracy * 100:.2f}%)\n")
+    print(f"Feature Profile: {feature_profile}\n")
 
     # Per-class precision, recall, F1
     precision, recall, f1, support = precision_recall_fscore_support(

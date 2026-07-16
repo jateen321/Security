@@ -49,7 +49,7 @@ def load_artifacts():
     with open(os.path.join(MODEL_DIR, "feature_columns.pkl"), "rb") as f:
         fc = pickle.load(f)
 
-    return model, scaler, le, fc
+    return model, scaler, le, fc, checkpoint.get("feature_profile", "full")
 
 
 def classify(features, model, scaler, le, fc):
@@ -488,8 +488,12 @@ def main():
     print("  ATTACK SIMULATION & DETECTION EVALUATION")
     print("=" * 70)
 
-    model, scaler, le, fc = load_artifacts()
+    model, scaler, le, fc, feature_profile = load_artifacts()
     scenarios = get_all_scenarios()
+
+    print(f"  Feature profile: {feature_profile}")
+    if feature_profile == "live":
+        print("  Content/session values in scenarios are intentionally ignored.")
 
     results_by_class = {"DoS": [], "Probe": [], "R2L": [], "U2R": [], "Normal": []}
     total_correct = 0
@@ -561,6 +565,7 @@ def main():
     os.makedirs(RESULTS_DIR, exist_ok=True)
     report = {
         "timestamp": datetime.now().isoformat(),
+        "feature_profile": feature_profile,
         "total_tests": total_tests,
         "total_correct": total_correct,
         "accuracy": round(total_correct / total_tests, 4),

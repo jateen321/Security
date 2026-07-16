@@ -4,18 +4,27 @@ Data preprocessing pipeline for the NSL-KDD dataset.
 Handles:
   - Loading raw CSVs with proper column headers
   - Mapping 23 fine-grained attack labels to 5 classes
+  - Selecting a 28-field live or 41-field offline feature profile
   - One-hot encoding categorical features
   - Standard scaling numerical features
   - Label encoding and one-hot encoding targets
   - Persisting preprocessing artifacts (scaler, encoders) for inference
 """
 
+import argparse
+import json
 import os
 import pickle
 
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import LabelEncoder, StandardScaler
+
+from feature_schema import (
+    DEFAULT_FEATURE_PROFILE,
+    FEATURE_PROFILES,
+    get_profile_features,
+)
 
 # ── Column names for the NSL-KDD dataset (41 features + label + difficulty) ──
 COLUMN_NAMES = [
@@ -78,9 +87,9 @@ def _map_labels(df):
     return df
 
 
-def load_and_preprocess():
+def load_and_preprocess(feature_profile=DEFAULT_FEATURE_PROFILE, persist_artifacts=True):
     """
-    Full preprocessing pipeline.
+    Full preprocessing pipeline using the requested feature profile.
 
     Returns
     -------
@@ -89,6 +98,8 @@ def load_and_preprocess():
     y_train : np.ndarray  — one-hot encoded labels for training
     y_test  : np.ndarray  — one-hot encoded labels for testing
     """
+    selected_features = get_profile_features(feature_profile)
+
     # ── 1. Load raw data ─────────────────────────────────────────────
     train_path = os.path.join(DATA_DIR, "KDDTrain+.txt")
     test_path = os.path.join(DATA_DIR, "KDDTest+.txt")
@@ -115,6 +126,12 @@ def load_and_preprocess():
     df_train.drop("label", axis=1, inplace=True)
     df_test.drop("label", axis=1, inplace=True)
 
+    # Live sensors cannot reliably observe NSL-KDD session/content fields.
+    # Select the raw feature profile before one-hot encoding so training and
+    # production inference have the same information contract.
+    df_train = df_train[list(selected_features)]
+    df_test = df_test[list(selected_features)]
+
     # ── 4. One-hot encode categorical features ───────────────────────
     df_train = pd.get_dummies(df_train, columns=CATEGORICAL_COLS)
     df_test = pd.get_dummies(df_test, columns=CATEGORICAL_COLS)
@@ -139,17 +156,26 @@ def load_and_preprocess():
     y_test = np.eye(num_classes)[y_test_enc]
 
     # ── 7. Persist artifacts for inference ───────────────────────────
-    os.makedirs(ARTIFACTS_DIR, exist_ok=True)
-    with open(os.path.join(ARTIFACTS_DIR, "scaler.pkl"), "wb") as f:
-        pickle.dump(scaler, f)
-    with open(os.path.join(ARTIFACTS_DIR, "label_encoder.pkl"), "wb") as f:
-        pickle.dump(label_encoder, f)
-    with open(os.path.join(ARTIFACTS_DIR, "feature_columns.pkl"), "wb") as f:
-        pickle.dump(list(df_train.columns), f)
+    if persist_artifacts:
+        os.makedirs(ARTIFACTS_DIR, exist_ok=True)
+        with open(os.path.join(ARTIFACTS_DIR, "scaler.pkl"), "wb") as f:
+            pickle.dump(scaler, f)
+        with open(os.path.join(ARTIFACTS_DIR, "label_encoder.pkl"), "wb") as f:
+            pickle.dump(label_encoder, f)
+        with open(os.path.join(ARTIFACTS_DIR, "feature_columns.pkl"), "wb") as f:
+            pickle.dump(list(df_train.columns), f)
+        with open(os.path.join(ARTIFACTS_DIR, "feature_profile.json"), "w") as f:
+            json.dump({
+                "profile": feature_profile,
+                "raw_features": list(selected_features),
+                "transformed_feature_count": len(df_train.columns),
+            }, f, indent=2)
 
     print(f"Preprocessing complete.")
     print(f"  Training samples : {X_train.shape[0]}")
     print(f"  Test samples     : {X_test.shape[0]}")
+    print(f"  Feature profile  : {feature_profile}")
+    print(f"  Raw features     : {len(selected_features)}")
     print(f"  Feature dimension: {X_train.shape[1]}")
     print(f"  Classes          : {list(label_encoder.classes_)}")
 
@@ -157,7 +183,15 @@ def load_and_preprocess():
 
 
 if __name__ == "__main__":
-    X_train, X_test, y_train, y_test = load_and_preprocess()
+    parser = argparse.ArgumentParser(description="Preprocess the NSL-KDD dataset.")
+    parser.add_argument(
+        "--feature-profile",
+        choices=sorted(FEATURE_PROFILES),
+        default=DEFAULT_FEATURE_PROFILE,
+        help="live excludes content fields unavailable to runtime sensors",
+    )
+    args = parser.parse_args()
+    X_train, X_test, y_train, y_test = load_and_preprocess(args.feature_profile)
     print(f"\nX_train shape: {X_train.shape}")
     print(f"X_test  shape: {X_test.shape}")
     print(f"y_train shape: {y_train.shape}")

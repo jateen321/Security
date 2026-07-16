@@ -33,6 +33,7 @@ from flask import Flask, render_template, Response, jsonify, request
 
 from model import build_model
 from feature_extractor import LiveFeatureExtractor
+from feature_schema import require_live_compatible
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(BASE_DIR, "saved_model")
@@ -135,7 +136,7 @@ def log_alert(entry):
 
 # ── Load model and preprocessing artifacts ───────────────────────────
 
-def load_model_artifacts():
+def load_model_artifacts(require_live=False):
     """Load the trained PyTorch model and preprocessing artifacts."""
     checkpoint = torch.load(
         os.path.join(MODEL_DIR, "ids_model.pth"),
@@ -152,6 +153,9 @@ def load_model_artifacts():
         label_encoder = pickle.load(f)
     with open(os.path.join(MODEL_DIR, "feature_columns.pkl"), "rb") as f:
         feature_columns = pickle.load(f)
+
+    if require_live:
+        require_live_compatible(feature_columns)
 
     return nn_model, scaler, label_encoder, feature_columns
 
@@ -188,8 +192,45 @@ def classify_connection(features, nn_model, scaler, label_encoder, feature_colum
     return predicted_class, confidence, all_proba
 
 
+def record_entry(entry):
+    """
+    Central bookkeeping for one classified connection, regardless of source
+    (local packet sniffer or the reverse-proxy gateway). Assigns an id,
+    updates stats, logs attacks, stores for export, and queues for SSE.
+    """
+    severity_level = entry.get("severity_level", "INFO")
+
+    with stats_lock:
+        stats["total_connections"] += 1
+        entry["id"] = stats["total_connections"]
+        entry.setdefault("datetime", datetime.now().isoformat())
+        stats["class_counts"][entry["predicted_class"]] += 1
+        stats["severity_counts"][severity_level] += 1
+        stats["top_sources"][entry["src_ip"]] += 1
+        stats["top_destinations"][entry["dst_ip"]] += 1
+
+        if entry.get("is_attack"):
+            stats["attacks_detected"] += 1
+            stats["recent_alerts"].append(entry)
+            if len(stats["recent_alerts"]) > 100:
+                stats["recent_alerts"] = stats["recent_alerts"][-100:]
+            log_alert(entry)
+
+    with all_conn_lock:
+        all_connections.append(entry)
+        if len(all_connections) > 5000:
+            del all_connections[:1000]
+
+    with queue_lock:
+        classified_queue.append(entry)
+        if len(classified_queue) > 200:
+            del classified_queue[:-200]
+
+    return entry
+
+
 def classification_worker(extractor, nn_model, scaler, label_encoder, feature_columns):
-    """Background thread: poll extractor for results, classify, and queue."""
+    """Background thread: poll the local packet sniffer, classify, and record."""
     while True:
         results = extractor.get_pending_results()
         for result in results:
@@ -204,7 +245,6 @@ def classification_worker(extractor, nn_model, scaler, label_encoder, feature_co
             mitre = MITRE_MAPPING.get(predicted_class, MITRE_MAPPING["Normal"])
 
             entry = {
-                "id": stats["total_connections"] + 1,
                 "src_ip": meta["src_ip"],
                 "dst_ip": meta["dst_ip"],
                 "src_port": meta["src_port"],
@@ -219,7 +259,6 @@ def classification_worker(extractor, nn_model, scaler, label_encoder, feature_co
                 "confidence": round(confidence, 4),
                 "probabilities": all_proba,
                 "timestamp": meta["timestamp"],
-                "datetime": datetime.now().isoformat(),
                 "is_attack": predicted_class != "Normal",
                 # Threat intelligence
                 "severity_level": severity["level"],
@@ -229,35 +268,9 @@ def classification_worker(extractor, nn_model, scaler, label_encoder, feature_co
                 "mitre_technique": mitre["technique"],
                 "mitre_description": mitre["description"],
                 "mitre_mitigation": mitre["mitigation"],
+                "source": "sniffer",
             }
-
-            # Update stats
-            with stats_lock:
-                stats["total_connections"] += 1
-                stats["class_counts"][predicted_class] += 1
-                stats["severity_counts"][severity["level"]] += 1
-                stats["top_sources"][meta["src_ip"]] += 1
-                stats["top_destinations"][meta["dst_ip"]] += 1
-
-                if entry["is_attack"]:
-                    stats["attacks_detected"] += 1
-                    stats["recent_alerts"].append(entry)
-                    if len(stats["recent_alerts"]) > 100:
-                        stats["recent_alerts"] = stats["recent_alerts"][-100:]
-                    # Log attack to file
-                    log_alert(entry)
-
-            # Store for export
-            with all_conn_lock:
-                all_connections.append(entry)
-                if len(all_connections) > 5000:
-                    del all_connections[:1000]
-
-            # Queue for SSE
-            with queue_lock:
-                classified_queue.append(entry)
-                if len(classified_queue) > 200:
-                    del classified_queue[:-200]
+            record_entry(entry)
 
         time.sleep(0.5)
 
@@ -268,6 +281,20 @@ def classification_worker(extractor, nn_model, scaler, label_encoder, feature_co
 def dashboard():
     """Serve the main dashboard page."""
     return render_template("dashboard.html")
+
+
+@app.route("/ingest", methods=["POST"])
+def ingest():
+    """
+    Receive a pre-classified connection from a remote sensor (the reverse-proxy
+    gateway). Lets the dashboard run as a pure console, decoupled from the
+    local packet sniffer.
+    """
+    entry = request.get_json(silent=True)
+    if not entry or "predicted_class" not in entry:
+        return jsonify({"error": "invalid entry"}), 400
+    recorded = record_entry(entry)
+    return jsonify({"status": "ok", "id": recorded["id"]})
 
 
 @app.route("/stream")
@@ -363,30 +390,41 @@ def main():
     print("  Professional Edition")
     print("=" * 60)
 
-    print("Loading trained model ...")
-    nn_model, scaler, label_encoder, feature_columns = load_model_artifacts()
-    print(f"  Model loaded. Classes: {list(label_encoder.classes_)}")
-
-    print("Starting live packet capture ...")
-    extractor = LiveFeatureExtractor(interface=None, connection_timeout=5.0)
-    extractor.start()
+    # SNIFFER_ENABLED=0 runs the dashboard as a pure console that only receives
+    # events from remote sensors (the gateway) via POST /ingest. Default: on.
+    sniffer_enabled = os.environ.get("SNIFFER_ENABLED", "1") != "0"
+    port = int(os.environ.get("DASHBOARD_PORT", "8080"))
 
     stats["start_time"] = time.time()
     os.makedirs(LOGS_DIR, exist_ok=True)
 
-    worker = threading.Thread(
-        target=classification_worker,
-        args=(extractor, nn_model, scaler, label_encoder, feature_columns),
-        daemon=True,
-    )
-    worker.start()
-    print("Classification worker started.")
+    if sniffer_enabled:
+        print("Loading trained model ...")
+        nn_model, scaler, label_encoder, feature_columns = load_model_artifacts(
+            require_live=True
+        )
+        print(f"  Model loaded. Classes: {list(label_encoder.classes_)}")
+
+        print("Starting live packet capture ...")
+        extractor = LiveFeatureExtractor(interface=None, connection_timeout=5.0)
+        extractor.start()
+
+        worker = threading.Thread(
+            target=classification_worker,
+            args=(extractor, nn_model, scaler, label_encoder, feature_columns),
+            daemon=True,
+        )
+        worker.start()
+        print("Classification worker started.")
+    else:
+        print("Console mode: packet sniffer disabled — receiving events via /ingest.")
     print(f"Alert logs: {LOGS_DIR}/")
 
-    print("\n  Dashboard: http://localhost:8080")
-    print("  Export:    http://localhost:8080/api/export")
+    print(f"\n  Dashboard: http://localhost:{port}")
+    print(f"  Export:    http://localhost:{port}/api/export")
+    print(f"  Ingest:    http://localhost:{port}/ingest  (POST, from gateway)")
     print("  Press Ctrl+C to stop.\n")
-    app.run(host="0.0.0.0", port=8080, debug=False, threaded=True)
+    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
 
 
 if __name__ == "__main__":

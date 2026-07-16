@@ -2,11 +2,13 @@
 Live Network Feature Extractor for the Intrusion Detection System.
 
 Captures packets with scapy, tracks TCP/UDP connections, and computes
-41 NSL-KDD-compatible features for each completed connection.
+NSL-KDD-compatible features for each completed connection. The production
+model consumes only the 28 observable fields in the ``live`` profile; legacy
+content placeholders are retained in extractor output for compatibility.
 
 Feature Groups:
   Basic (1-9)      : From packet headers
-  Content (10-22)  : Approximated from payload inspection
+  Content (10-22)  : Legacy placeholders, excluded by the live model
   Time-based (23-31): 2-second sliding window per host
   Host-based (32-41): Rolling buffer of last 100 connections per dest host
 
@@ -72,7 +74,7 @@ class Connection:
         self.rst_from_dst = False
         self.rejected = False
 
-        # Content features (approximated)
+        # Legacy content placeholders (not consumed by the live model)
         self.land = 0
         self.wrong_fragment = 0
         self.urgent = 0
@@ -204,7 +206,7 @@ class Connection:
         }
 
     def get_content_features(self):
-        """Return content features (10-22), mostly approximated."""
+        """Return legacy content placeholders for schema compatibility."""
         return {
             "hot": self.hot,
             "num_failed_logins": self.num_failed_logins,
