@@ -18,7 +18,7 @@ from scapy.all import IP, TCP, Raw  # noqa: E402
 from feature_extractor import _client_is_source, LiveFeatureExtractor  # noqa: E402
 
 CLIENT = "192.168.0.106"
-SERVER = "160.79.104.10"
+SERVER = "203.0.113.10"   # RFC 5737 documentation range
 ROUTER = "192.168.0.1"
 
 

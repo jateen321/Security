@@ -505,7 +505,7 @@ service='http_443s' : 1,361 of 3,335 flagged      (40.8%)
 DoS     (19)         283.0           501.0           0.0
 Normal  (31)         283.0           501.0           0.0
 
-all 19 DoS -> one destination: 216.47.157.249
+all 19 DoS -> one destination (a single external host)
 ```
 
 **Identical bytes, identical duration, opposite verdicts.** The 19 flagged
