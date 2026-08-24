@@ -34,6 +34,30 @@ PORT_TO_SERVICE = {
     544: "kshell", 993: "imap4", 995: "pop_3",
 }
 
+def _client_is_source(src_ip, src_port, dst_ip, dst_port):
+    """
+    Decide whether a packet's source is the client (connection originator).
+
+    NSL-KDD records run client -> server, so direction must resolve identically
+    for every packet of a conversation; otherwise `service` and the byte counts
+    depend on which packet happened to arrive first. Resolution order:
+
+      1. A recognised service port marks the server side.
+      2. Otherwise the lower port is the server — ephemeral source ports are
+         allocated high (IANA: 49152-65535).
+      3. Ports equal (ICMP has none; mDNS is 5353 -> 5353) — order by IP so
+         that A->B and B->A still collapse to one key.
+    """
+    src_known = src_port in PORT_TO_SERVICE
+    dst_known = dst_port in PORT_TO_SERVICE
+
+    if dst_known != src_known:
+        return dst_known
+    if src_port != dst_port:
+        return src_port > dst_port
+    return (src_ip, src_port) <= (dst_ip, dst_port)
+
+
 # ── TCP flag-to-connection-status mapping ────────────────────────────
 # NSL-KDD flag values:
 #   SF   = normal SYN-FIN (complete connection)
@@ -133,7 +157,17 @@ class Connection:
         self.packet_count += 1
 
         if IP in pkt:
-            payload_len = len(pkt[IP].payload)
+            # NSL-KDD src_bytes/dst_bytes count application data only.
+            # pkt[IP].payload is the whole transport segment — TCP/UDP header
+            # included — so measuring it inflates every flow and gives a bare
+            # SYN a phantom 20 bytes it never carried.
+            if TCP in pkt:
+                payload_len = len(pkt[TCP].payload)
+            elif UDP in pkt:
+                payload_len = len(pkt[UDP].payload)
+            else:
+                payload_len = len(pkt[IP].payload)
+
             if is_from_src:
                 self.src_bytes += payload_len
             else:
@@ -421,14 +455,21 @@ class LiveFeatureExtractor:
         else:
             return None, None, None
 
-        # Normalize: smaller IP/port is always "source" for lookup
-        fwd_key = (src_ip, src_port, dst_ip, dst_port)
-        rev_key = (dst_ip, dst_port, src_ip, src_port)
+        # Canonicalise direction so both halves of a conversation collapse to a
+        # single key with the client as source.
+        #
+        # NSL-KDD records are strictly client -> server: `service` is derived
+        # from the destination port, and src_bytes/dst_bytes mean client bytes
+        # and server bytes respectively. Keying on whichever packet happened to
+        # be seen first breaks both of those — a server->client packet arriving
+        # first (sniffer started mid-conversation, or the client SYN was missed)
+        # produces a connection whose destination port is ephemeral, so
+        # `service` falls through to "other" and the byte counts are swapped.
+        client_first = _client_is_source(src_ip, src_port, dst_ip, dst_port)
 
-        with self.conn_lock:
-            if rev_key in self.connections:
-                return rev_key, False, protocol  # Packet is from "destination"
-            return fwd_key, True, protocol  # Packet is from "source"
+        if client_first:
+            return (src_ip, src_port, dst_ip, dst_port), True, protocol
+        return (dst_ip, dst_port, src_ip, src_port), False, protocol
 
     def _packet_callback(self, pkt):
         """Process each captured packet."""
