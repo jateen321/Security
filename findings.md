@@ -932,7 +932,7 @@ measures in-distribution behaviour only — it cannot speak to `http_443s`.
 
 ## 8. Open issues
 
-Known, unfixed at time of writing:
+Known, unfixed at time of writing. Resolved in commit `514ea36`: stale `input_dim=122` in `model.py`, the port-5000 docstring in `app.py`, four tracked `__pycache__/*.pyc` files, and 632 pre-fix alert records in `logs/alerts_2026-03-0{8,9}.jsonl` (500 of them U2R, almost all false positives from §7a and §7b).
 
 | Issue | Location | Severity |
 |---|---|---|
@@ -940,15 +940,13 @@ Known, unfixed at time of writing:
 | **Zero-payload flows are still classified** | `feature_extractor.py` | **High** — 39 of 52 flagged; see §7e |
 | Modern protocols (mDNS, FCM, Apple push) map to `service='other'` | `feature_extractor.py:28` | **High** — now the largest remaining source: 126 of the predicted 153 residual alerts (§7f). In-vocabulary, so the §7f gate does not apply |
 | Alert log records only attacks, and omits count/rate features | `app.py` | Medium — only **6 of 28** live features are recoverable from an alert record (`duration`, `protocol_type`, `service`, `flag`, `src_bytes`, `dst_bytes`); the 22 missing are `land`, `wrong_fragment`, `urgent` and every `count`/rate/`dst_host_*` field. Combined with 0 Normal rows, this blocks offline re-analysis. Worked around with `IDS_FEATURE_DUMP` |
-| Hardcoded `input_dim=122` in sanity check | `model.py:68` | Low — stale, live profile is 109 |
-| Docstring says port 5000, actual default 8080 | `app.py:16` | Low |
-| Four `__pycache__/*.pyc` files tracked in git | repo root | Low |
-| `saved_model/feature_profile.json` untracked | `saved_model/` | Low |
+| `saved_model/feature_profile.json` untracked | `saved_model/` | Low — `saved_model/` is gitignored; the other artifacts predate that rule and stayed tracked. Nothing reads the JSON (`require_live_compatible()` validates `feature_columns` directly), so a clone still runs |
 
-### Not yet committed
+### Repository state
 
-All work described above is uncommitted on branch
-`live-feature-profile-and-gateway`. `origin/main` remains at `1c85dda` — the
+All work described above is committed on branch
+`live-feature-profile-and-gateway` (9 commits, `2c31dd7..514ea36`).
+**Not merged and not pushed** — `origin/main` remains at `1c85dda`, the
 pre-gateway state containing the unservable 122-dim model.
 
 ---
