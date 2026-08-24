@@ -390,6 +390,75 @@ that is essentially defined as an attack.
 NSL-KDD cannot represent benign HTTPS, and benign HTTPS is the majority of
 modern traffic. The honest fix is a modern dataset, not a threshold.
 
+### 7f. Fix — refuse to classify an unknown service
+
+**Measured before the change** (`/api/export`, 4,508 buffered connections):
+
+| service | DoS | Normal | Probe | R2L | U2R | total |
+|---|---:|---:|---:|---:|---:|---:|
+| `http_443s` | 1,204 | 1,974 | 157 | 0 | 0 | 3,335 |
+| `domain_u` | 0 | 793 | 0 | 0 | 0 | 793 |
+| `other` | 0 | 190 | 0 | 122 | 4 | 316 |
+| `http` | 19 | 31 | 0 | 0 | 0 | 50 |
+
+```
+flagged as attack             : 1,514 / 4,508  (33.6%)
+http_443s share of ALL alerts : 89.9%
+HTTPS flows flagged           : 1,361 / 3,335  (40.8%)
+```
+
+**The fix is a gate, not a relabel.** `classify_connection` now checks whether
+any of the 70 `service_*` columns is set. If none is, it returns `Unknown` with
+confidence 0.0 and does not consult the model at all.
+
+Three properties that made this the right choice over mapping `443 -> http`:
+
+1. **It is honest.** Mapping HTTPS onto `http` asserts that TLS traffic is 1999
+   cleartext HTTP. Mapping it onto NSL-KDD's real `http_443` is worse — 523 of
+   530 such rows are `neptune`, so browsing would be labelled a SYN flood.
+2. **It generalises.** `PORT_TO_SERVICE` will always be incomplete against real
+   traffic; 443 was simply the first gap noticed. The gate covers every unknown
+   service, including ones not yet encountered.
+3. **One-hot encoding is what makes it possible.** §10 found ordinal encoding
+   ties one-hot on benchmark accuracy while using 40 dimensions instead of 109.
+   The tie is broken here: ordinal has no "no value" state, so this gate could
+   not be written against it.
+
+`Unknown` is deliberately a **third state**, not `Normal`. Calling it normal
+would assert the traffic is benign, which the model equally cannot support.
+`is_attack` was `predicted_class != "Normal"` in both `app.py` and
+`gateway.py`; both now exclude `Unknown`, and `SEVERITY_MAP` / `MITRE_MAPPING`
+carry explicit entries — without them, `.get(cls, ...["Normal"])` would have
+rendered abstentions as green INFO with no error, which looks like success.
+
+**Implementation note that cost a bug elsewhere in this project.** The check
+runs *before* `scaler.transform()`. `StandardScaler` subtracts each column's
+training mean, so the all-zero block becomes all-nonzero — measured: sum
+`0.0 -> -5.77`, with **0 of 70** columns still zero. A gate placed one line
+later would silently never fire.
+
+**Predicted residual, stated before implementing:** 1,514 − 1,361 = **153
+alerts (3.4%)** — 126 `other`, 19 `http`, 8 `imap4`. The gate does not touch
+`other`: those rows are fully in-vocabulary (`service_other` = 1), so the model
+has a basis and the gate correctly stays out of the way. §7e identified them as
+mDNS, FCM, ICMP and Apple push — modern protocols with no NSL-KDD equivalent.
+That is a separate defect requiring a separate fix.
+
+Covered by 9 regression tests in `tests/test_unknown_service_gate.py`,
+including that the gate never fires on a known service and that the check
+precedes scaling.
+
+**Two things this does not establish.** (1) The 89.9% suppression is
+deterministic — the gate ignores the other 27 features, so it holds by
+construction — but the 153-alert residual is a model output and needs a sensor
+restart to confirm against live traffic. (2) **The gate suppresses genuine
+HTTPS attacks along with the false ones.** This capture has no ground truth and
+no known attacks in it, so that cost is *unmeasured*, not zero. What the gate
+buys is that the system now reports "I cannot judge this traffic" instead of
+calling 40.8% of normal browsing an attack. Roughly 74% of live traffic becomes
+unclassifiable, which is the accurate statement of what a 1999-vintage dataset
+can do against modern encrypted traffic.
+
 ### 7d. Why the false positives are R2L and U2R specifically
 
 The reversed flows of §7a are off-distribution — they cannot occur in NSL-KDD.
@@ -739,9 +808,9 @@ Known, unfixed at time of writing:
 
 | Issue | Location | Severity |
 |---|---|---|
-| **`http_443s` matches no model vocabulary** | `feature_extractor.py:28` | **High** — 82% of remaining alerts; see §7b, §7e |
+| ~~`http_443s` matches no model vocabulary~~ | `app.py` | **Fixed** — abstention gate, §7f. Was 89.9% of all alerts |
 | **Zero-payload flows are still classified** | `feature_extractor.py` | **High** — 39 of 52 flagged; see §7e |
-| Modern protocols (mDNS, FCM, QUIC) have no NSL-KDD equivalent | `feature_extractor.py:28` | Medium — the 7.1% residual in §7e |
+| Modern protocols (mDNS, FCM, Apple push) map to `service='other'` | `feature_extractor.py:28` | **High** — now the largest remaining source: 126 of the predicted 153 residual alerts (§7f). In-vocabulary, so the §7f gate does not apply |
 | Alert log records only attacks, and omits count/rate features | `app.py` | Medium — only **6 of 28** live features are recoverable from an alert record (`duration`, `protocol_type`, `service`, `flag`, `src_bytes`, `dst_bytes`); the 22 missing are `land`, `wrong_fragment`, `urgent` and every `count`/rate/`dst_host_*` field. Combined with 0 Normal rows, this blocks offline re-analysis. Worked around with `IDS_FEATURE_DUMP` |
 | Hardcoded `input_dim=122` in sanity check | `model.py:68` | Low — stale, live profile is 109 |
 | Docstring says port 5000, actual default 8080 | `app.py:16` | Low |

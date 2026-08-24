@@ -54,6 +54,7 @@ SEVERITY_MAP = {
     "Probe":  {"level": "MEDIUM", "score": 5, "color": "#f97316"},
     "R2L":    {"level": "CRITICAL", "score": 9, "color": "#dc2626"},
     "U2R":    {"level": "CRITICAL", "score": 10, "color": "#7c2d12"},
+    "Unknown": {"level": "UNKNOWN", "score": 0, "color": "#64748b"},
 }
 
 MITRE_MAPPING = {
@@ -104,6 +105,17 @@ MITRE_MAPPING = {
         "sub_techniques": [],
         "description": "Legitimate network activity.",
         "mitigation": "N/A",
+    },
+    "Unknown": {
+        "tactic": "N/A",
+        "technique": "N/A",
+        "sub_techniques": [],
+        "description": (
+            "Not classified. The service on this connection is absent from the "
+            "model's training vocabulary, so no prediction is defensible. This "
+            "is an abstention, not a verdict of benign."
+        ),
+        "mitigation": "Evaluate with a detector trained on modern traffic.",
     },
 }
 
@@ -177,6 +189,26 @@ def classify_connection(features, nn_model, scaler, label_encoder, feature_colum
         if col not in df.columns:
             df[col] = 0
     df = df[feature_columns]
+
+    # Refuse to classify a service the model has never seen.
+    #
+    # `service` is one-hot encoded across 70 columns, so a known service sets
+    # exactly one of them. A service absent from the training vocabulary sets
+    # none — the reindex above silently drops its column. That all-zero block
+    # occurs in 0 of 125,973 training rows, so the model is not interpolating
+    # between known cases but extrapolating into empty space, and softmax has
+    # no output meaning "I don't know". It answers confidently anyway: 89.9%
+    # of this sensor's alerts were HTTPS, whose label `http_443s` matches no
+    # column. See findings.md section 7b.
+    #
+    # This must run BEFORE scaler.transform(): StandardScaler subtracts each
+    # column's training mean, which turns the all-zero block into all-nonzero
+    # (measured: sum 0.0 -> -5.77, with 0 of 70 still zero) and destroys the
+    # signature being tested for.
+    service_cols = [c for c in feature_columns if c.startswith("service_")]
+    if df[service_cols].values.sum() == 0:
+        abstain = {c: 0.0 for c in label_encoder.classes_}
+        return "Unknown", 0.0, abstain
 
     X = scaler.transform(df.values.astype(np.float32))
     X_tensor = torch.tensor(X, dtype=torch.float32)
@@ -293,7 +325,7 @@ def classification_worker(extractor, nn_model, scaler, label_encoder, feature_co
                 "confidence": round(confidence, 4),
                 "probabilities": all_proba,
                 "timestamp": meta["timestamp"],
-                "is_attack": predicted_class != "Normal",
+                "is_attack": predicted_class not in ("Normal", "Unknown"),
                 # Threat intelligence
                 "severity_level": severity["level"],
                 "severity_score": severity["score"],

@@ -169,7 +169,7 @@ def _emit_alert(features, meta):
         "src_bytes": features["src_bytes"], "dst_bytes": features["dst_bytes"],
         "predicted_class": predicted_class, "confidence": round(confidence, 4),
         "probabilities": all_proba, "timestamp": meta["timestamp"],
-        "is_attack": predicted_class != "Normal",
+        "is_attack": predicted_class not in ("Normal", "Unknown"),
         "severity_level": severity["level"], "severity_score": severity["score"],
         "severity_color": severity["color"], "mitre_tactic": mitre["tactic"],
         "mitre_technique": mitre["technique"], "mitre_description": mitre["description"],
