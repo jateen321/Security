@@ -328,6 +328,12 @@ a denial-of-service attack** (601 DoS vs 442 Normal vs 12 Probe).
 > inferred from a confidence gradient across one burst and **it is wrong**.
 > Sweeping `count` from 1 to 50 on real NSL-KDD rows barely moves the
 > prediction (200/200 stay Normal at every value ≥10). The real cause is below.
+>
+> **That correction stands for `http_443s` but not in general.** §7g finds that
+> for services that *are* in the vocabulary, connection count does appear to
+> drive false positives. Both are true in their own domain: `http_443s` failed
+> because of the all-zero vector, while in-vocabulary web traffic fails because
+> of modern connection rates.
 
 `feature_extractor.py` maps port 443 to the service label **`http_443s`**.
 NSL-KDD's actual label is **`http_443`** — no trailing `s`. The invented label
@@ -458,6 +464,66 @@ buys is that the system now reports "I cannot judge this traffic" instead of
 calling 40.8% of normal browsing an attack. Roughly 74% of live traffic becomes
 unclassifiable, which is the accurate statement of what a 1999-vintage dataset
 can do against modern encrypted traffic.
+
+### 7g. Relabelling port 443 to `http` does not fix it
+
+Proposed on sound reasoning: HTTPS is HTTP with the content encrypted, and the
+live profile contains **no content features** — NSL-KDD's fields 10-22 were
+dropped because a sniffer cannot observe them. So encryption hides nothing this
+model was going to use, and `http` looks like the natural label for port 443.
+
+The premise is correct. The conclusion does not survive measurement.
+
+**1. The re-encode is inconclusive — the answer is dominated by features the
+alert log does not record.** The same 3,335 live HTTPS flows, only `service`
+changed, sweeping count/rate over a plausible range:
+
+| count | dst_host_count | as `http_443s` | as `http` |
+|---:|---:|---|---|
+| 2 | 10 | abstain (gate) | 55/3,335 — **1.6%** |
+| 6 | 104 | abstain (gate) | 2,320/3,335 — **69.6%** |
+| 23 | 255 | abstain (gate) | 31/3,335 — **0.9%** |
+| 50 | 255 | abstain (gate) | 31/3,335 — **0.9%** |
+
+A swing from **0.9% to 69.6%** driven entirely by guessed inputs. The service
+label is not what decides these classifications. *This table establishes only
+that the question cannot be answered without real count/rate values — it is not
+evidence for any particular rate.*
+
+**2. Real port-80 traffic is flagged at nearly the HTTPS rate.** 50 live `http`
+flows with genuine feature vectors, nothing guessed:
+
+```
+service='http'      :    19 of    50 flagged DoS  (38.0%)
+service='http_443s' : 1,361 of 3,335 flagged      (40.8%)
+```
+
+`http` is not a safe harbour. And the discriminator is visible:
+
+```
+                src_bytes(med)  dst_bytes(med)  duration(med)
+DoS     (19)         283.0           501.0           0.0
+Normal  (31)         283.0           501.0           0.0
+
+all 19 DoS -> one destination: 216.47.157.249
+```
+
+**Identical bytes, identical duration, opposite verdicts.** The 19 flagged
+flows all went to a single host, so what separates them from the 31 benign ones
+is connection count. A browser opening repeated parallel connections to one
+server resembles a flood to a model trained when a page was one request.
+
+**Conclusion.** The false positives on web traffic are not caused by the model
+being unable to see inside TLS. They are caused by **modern connection
+patterns**, which the `http` label carries just as badly. Relabelling would
+move the problem and trade an honest abstention for a confident wrong answer.
+The §7f gate stays.
+
+*Caveats.* (1) 50 flows is a small sample for the 38.0% figure. (2) The count
+values were **not directly observed** — the export does not carry them; the
+single-destination pattern is strong circumstantial evidence, not proof. (3)
+Settling this properly needs `IDS_FEATURE_DUMP` on a live capture, after which
+`443 -> http` becomes measurable rather than arguable.
 
 ### 7d. Why the false positives are R2L and U2R specifically
 
