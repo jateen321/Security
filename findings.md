@@ -525,6 +525,68 @@ single-destination pattern is strong circumstantial evidence, not proof. (3)
 Settling this properly needs `IDS_FEATURE_DUMP` on a live capture, after which
 `443 -> http` becomes measurable rather than arguable.
 
+### 7h. Attempted method — replaying the export to rebuild count features (failed)
+
+The count/rate features are pure functions of the connection stream: order,
+timestamps, `dst_ip`, `service`, `flag`, `src_port`. The `/api/export` CSV
+carries all of those, so in principle they can be recomputed exactly rather
+than guessed, and §7g's inconclusive sweep resolved without a new capture.
+
+Replayed 4,508 exported connections through the extractor's own
+`TimeWindowTracker` and `HostTracker`, driving their clock from each record's
+timestamp and preserving the `add`-then-`get_features` order of
+`feature_extractor.py:504-510`. With only `service` changed on 2,986 real HTTPS
+flows:
+
+| label | flagged |
+|---|---|
+| `http_443s` (gate) | 0 / 2,986 — abstained |
+| `http` | 0 / 2,986 (0.0%) |
+| `http_443` | 36 / 2,986 (1.2%) |
+| `private` | 2 / 2,986 (0.1%) |
+| `other` | 0 / 2,986 (0.0%) |
+
+**These numbers are artifacts and must not be quoted.** The validation step —
+re-classifying each connection under its *original* service and comparing
+against the prediction already on record — showed 86.0% agreement overall, but
+that aggregate is misleading:
+
+```
+service      n     agree    mismatches
+domain_u   793   100.0%     {}
+imap4        8   100.0%     {}
+ntp_u        6   100.0%     {}
+other      316    54.1%     {R2L->Normal: 114, Normal->U2R: 18}
+http        50    62.0%     {DoS->Normal: 19}
+```
+
+The 86% is carried entirely by 793 `domain_u` rows that are trivially Normal.
+**On the connections that were actually flagged, the reconstruction reproduces
+almost none of them** — every one of the 19 port-80 DoS alerts and 114 of the
+`other` R2L alerts come back Normal.
+
+Cause: `all_connections` is a rolling buffer capped at 5,000 and trimmed by
+1,000, so the export held 4,508 of the sensor's 14,464 connections. The live
+trackers had full history; the replay has only the tail. Reconstructed
+`dst_host_count` never exceeds **32**, against `HostTracker`'s buffer size of
+**100**. Every count comes out systematically low, and at low counts this model
+calls everything Normal — as §7g's sweep already showed (count=2 → 1.6%).
+
+**What the failure does corroborate.** The flows the replay got wrong are
+exactly those whose real counts were high, and lowering their counts flipped
+them to Normal. That is independent support for §7g's conclusion that
+connection count, not the service label, drives these false positives.
+
+**Status of the `443 -> http` proposal: still open, not refuted.** If count is
+the real driver then the label may be harmless. It cannot be demonstrated from
+truncated data, and `IDS_FEATURE_DUMP` on a live capture remains the way to
+settle it.
+
+*Caveat on the method itself: `land`, `wrong_fragment` and `urgent` are not in
+the export and were set to 0 (defensible for benign traffic, but assumed). The
+method would become sound if the export were not truncated — the failure is
+missing history, not a flaw in the replay logic.*
+
 ### 7d. Why the false positives are R2L and U2R specifically
 
 The reversed flows of §7a are off-distribution — they cannot occur in NSL-KDD.
