@@ -1,0 +1,788 @@
+# Findings
+
+Engineering findings for the NSL-KDD intrusion detection system, recorded
+2026-08-24. Every number here was measured, not estimated. Where a claim rests
+on an assumption, the assumption is stated.
+
+**Contents**
+
+1. [Train/serve skew: the model could not be served](#1-trainserve-skew-the-model-could-not-be-served)
+2. [Live-profile retrain results](#2-live-profile-retrain-results)
+3. [Dropping 13 features cost nothing](#3-dropping-13-features-cost-nothing)
+4. [Class-weighted loss was a silent no-op](#4-class-weighted-loss-was-a-silent-no-op)
+5. [Why R2L and U2R recall are low](#5-why-r2l-and-u2r-recall-are-low)
+6. [The simulation harness was measuring itself](#6-the-simulation-harness-was-measuring-itself)
+7. [Live deployment: ~53% false positive rate](#7-live-deployment--53-false-positive-rate)
+8. [Open issues](#8-open-issues)
+9. [SMOTE vs class-weighted loss](#9-smote-vs-class-weighted-loss--the-benchmark-and-the-deployment-disagree)
+
+---
+
+## 1. Train/serve skew: the model could not be served
+
+**Finding.** The originally committed model was trained on all 41 NSL-KDD
+fields, but 13 of them describe authenticated session state that no runtime
+sensor can observe.
+
+The 13 unobservable fields (NSL-KDD positions 10–22):
+
+```
+hot, num_failed_logins, logged_in, num_compromised, root_shell,
+su_attempted, num_root, num_file_creations, num_shells,
+num_access_files, num_outbound_cmds, is_host_login, is_guest_login
+```
+
+A packet sniffer sees headers; an HTTP reverse proxy sees one request. Neither
+can report whether a root shell was obtained. Under TLS the question is moot.
+Both sensors were therefore filling these with zeros at inference — feeding the
+model 13 constant values it had been trained to treat as informative.
+
+**Resolution.** `feature_schema.py` defines the contract explicitly:
+
+| Profile | Raw fields | Model input dim | Purpose |
+|---|---|---|---|
+| `full` | 41 | 122 | Offline NSL-KDD benchmarking only |
+| `live` | 28 | 109 | Production — what both sensors run |
+
+`require_live_compatible()` raises at sensor startup rather than degrading
+silently, so a mismatched model fails closed instead of emitting confident
+nonsense. Verified: the legacy 122-dim checkpoint is refused by both `app.py`
+and `gateway.py`.
+
+**Why this matters.** The failure was invisible to every offline metric. The
+model scored 77.80% on the test set while being unservable in the deployment it
+was written for.
+
+---
+
+## 2. Live-profile retrain results
+
+Retrained with `--feature-profile live`. Evaluated on the held-out `KDDTest+`
+split (22,544 connections).
+
+| Class | Precision | Recall | F1 | Support |
+|---|---|---|---|---|
+| DoS | 0.96 | 0.81 | 0.88 | 7,460 |
+| Normal | 0.70 | 0.95 | 0.81 | 9,711 |
+| Probe | 0.78 | 0.73 | 0.75 | 2,421 |
+| R2L | 0.85 | 0.22 | 0.35 | 2,885 |
+| U2R | 0.17 | 0.19 | 0.18 | 67 |
+
+**Accuracy 78.43% · Macro-F1 0.59 · Weighted-F1 0.76**
+
+Run details: 72,453 parameters; early-stopped at epoch 45; best weights from
+epoch 33; SMOTE balanced the training split from 100,779 to 269,605 samples
+(53,921 per class).
+
+**Accuracy is a weak metric here.** Always predicting `Normal` scores 43% on
+this split. Macro-F1 weights all five classes equally and cannot be inflated by
+ignoring the rare ones — it is the honest number.
+
+**78.43% is one seed's draw, not a stable property of the architecture.**
+Three runs that differ *only* in random seed (weight initialisation, batch
+shuffling, train/validation split) — everything else identical:
+
+| seed | test acc | macro-F1 | epochs |
+|---|---|---|---|
+| 42 | 0.7795 | 0.5445 | 47 |
+| 7 | 0.7722 | 0.5399 | 80 (hit the cap, did not converge) |
+| 1234 | 0.7623 | 0.5256 | 62 |
+| **mean ± sd** | **0.7713 ± 0.0086** | **0.5367 ± 0.0099** | |
+
+**Range: 1.72 pp on accuracy, 1.89 pp on macro-F1.** Any comparison between two
+configurations that differ by less than roughly 2 pp is inside this noise and
+cannot be called a difference on a single run each.
+
+*Two caveats.* (1) These three runs were trained **without SMOTE**, so their
+absolute values are not comparable to the 78.43% above — only the *spread* is
+being claimed. Whether the SMOTE configuration has similar seed variance is
+untested; only one SMOTE run exists at a second seed (42 → 0.7788). (2) Part of
+this spread is unequal training budget rather than seed sensitivity proper:
+seed 7 hit the 80-epoch ceiling while still improving, so it was cut off mid-
+learning.
+
+---
+
+## 3. Dropping 13 features cost nothing
+
+Measured against the 41-field baseline under identical hyperparameters — same
+seed (42), architecture, schedule, batch size, and patience. Confirmed by
+diffing `train.py` at commit `2c31dd7`: only the argparse flag, the profile
+pass-through, and one checkpoint key changed. No hyperparameter was altered, so
+the two runs are a matched pair.
+
+| | Full (41) | Live (28) |
+|---|---|---|
+| Accuracy | 77.80% | **78.43%** |
+| DoS F1 | 0.89 | 0.88 |
+| Normal F1 | 0.81 | 0.81 |
+| Probe F1 | 0.72 | **0.75** |
+| R2L F1 | 0.23 | **0.35** |
+| U2R F1 | 0.24 | 0.18 |
+
+**Interpretation.** The excluded fields are near-constant zeros for most rows,
+so they carried little signal while adding 13 dimensions of noise. Closing the
+train/serve gap was free — and R2L F1 improved by 52%.
+
+---
+
+## 4. Class-weighted loss was a silent no-op
+
+**Finding.** `train.py` computed inverse-frequency class weights and passed
+them to `CrossEntropyLoss`. But the weights were derived from `y_tr_np`
+*after* SMOTE had reassigned that variable and balanced every class to 53,921
+samples. All five weights evaluated to exactly `1.0000`.
+
+Confirmed in the training log:
+
+```
+Class weights:
+  Class 0: weight = 1.0000
+  Class 1: weight = 1.0000
+  Class 2: weight = 1.0000
+  Class 3: weight = 1.0000
+  Class 4: weight = 1.0000
+```
+
+**Verification before removal.** `CrossEntropyLoss(weight=all_ones)` was tested
+against unweighted `CrossEntropyLoss` on identical input: both returned
+`1.9957494735717773` — bit-identical. Removal therefore required no retrain and
+invalidated no published metric.
+
+The code has been removed and replaced with a comment explaining that balance
+is handled in one place (SMOTE) rather than split across resampling and loss.
+The README claim of "class-weighted loss" was corrected.
+
+---
+
+## 5. Why R2L and U2R recall are low
+
+**This is the benchmark behaving as designed, not a pipeline defect.**
+
+`KDDTest+` deliberately contains attack variants absent from the training
+split:
+
+| Class | Share of train | Share of test | Ratio |
+|---|---|---|---|
+| R2L | 0.79% | 12.80% | **16×** |
+| U2R | 52 samples total | 67 samples | — |
+
+The detector is being scored on novel-attack generalisation, not memorisation.
+
+The gap is visible in the training logs: **validation loss 0.035 (98.9%
+accuracy) against test loss 2.846 (78.43%)**. Validation is a random slice of
+the training distribution; the test set deliberately is not.
+
+R2L precision 0.85 against recall 0.22 shows the shape of it — when the model
+does flag R2L it is usually right; it simply misses attack types it never saw.
+
+---
+
+## 6. The simulation harness was measuring itself
+
+`simulate_attacks.py` contained 15 hand-authored attack scenarios and reported
+a headline "67% detection" figure. **The scenarios did not resemble the attacks
+they claimed to represent.**
+
+Compared against real NSL-KDD rows carrying the same labels:
+
+| Scenario | Field | Scenario said | Real data |
+|---|---|---|---|
+| `guess_passwd` | `service` | `ftp` | **`telnet` (53/53 rows)** |
+| `guess_passwd` | `flag` | `SF` | **`RSTO` (45/53)** |
+| `guess_passwd` | `count` | 50 | 2 (p10–p90: 1–2) |
+| `perl` | `service` | `ftp` | **`telnet` (3/3)** |
+| `perl` | `dst_host_count` | 2 | 255 |
+| `satan` | `flag` | `S0` | **`REJ` 1964 / `SF` 1559 of 3633** |
+| `phf` | `dst_bytes` | 1000 | 8127 |
+| `phf` | `dst_host_count` | 10 | 255 |
+
+**The decisive test.** Real NSL-KDD rows were pushed through the exact same
+`classify()` path as the synthetic scenarios:
+
+| Attack | Synthetic scenario | Real rows |
+|---|---|---|
+| `guess_passwd` (R2L) | missed | **38/40 detected (95%)** |
+| `ftp_write` (R2L) | missed | **7/8 detected (88%)** |
+| `satan` (Probe) | missed | **40/40 detected (100%)** |
+| `perl` (U2R) | missed | 2/3 detected (67%) |
+| `phf` (R2L) | missed | 1/4 detected (25%) |
+
+*Caveat: these are training-split rows, so absolute rates are optimistic. The
+contrast is the point, not the magnitude.*
+
+**Conclusion.** The 67% figure measured how well the scenario author guessed
+NSL-KDD's feature conventions, not how well the detector works. It understated
+the model.
+
+Secondary defects in the same file: it never called `require_live_compatible()`
+(the one place the fail-closed guarantee was absent); its `Avg Conf` column
+averaged confidence in the *predicted* class regardless of correctness,
+producing the nonsensical row `R2L — 0 detected — 0% — 85.7% confidence`; and
+it duplicated the inference path from `app.py` rather than importing it, which
+is how the drift happened.
+
+**Action taken.** `simulate_attacks.py` and `results/simulation_report.json`
+were deleted. Recoverable from commit `2c31dd7` if ever needed.
+
+---
+
+## 7. Live deployment: ~53% false positive rate
+
+**The most important finding in this document.**
+
+The dashboard was run with the live packet sniffer against real traffic from an
+ordinary laptop on a home network — DNS to the local router, HTTPS to
+Cloudflare/Google endpoints, mDNS discovery.
+
+**Snapshot at 692 seconds uptime, 1,765 connections:**
+
+| Metric | Value |
+|---|---|
+| Total connections | 1,765 |
+| Flagged as attack | **928 (52.6%)** |
+| CRITICAL | 306 |
+| HIGH | 610 |
+| MEDIUM | 12 |
+| INFO (Normal) | 837 |
+
+Class breakdown: DoS 610 · R2L 211 · U2R 95 · Probe 12 · Normal 837.
+
+**Assumption stated plainly:** essentially all of this traffic is benign, so
+these are false positives. That assumption is the basis of the 52.6% figure.
+
+The threat-level meter reads CRITICAL permanently and is therefore
+non-functional as an indicator.
+
+**A test-set macro-F1 of 0.59 did not predict this.** Two mechanisms account
+for 854 of the 928 alerts (92%).
+
+### 7a. Bug — connection direction is never normalized
+
+`feature_extractor.py:424`:
+
+```python
+# Normalize: smaller IP/port is always "source" for lookup
+fwd_key = (src_ip, src_port, dst_ip, dst_port)
+rev_key = (dst_ip, dst_port, src_ip, src_port)
+```
+
+The comment describes normalization. **The code performs none** — there is no
+comparison, no `min()`, no ordering. It keys on whichever direction the first
+observed packet happened to travel. When the sniffer starts mid-conversation or
+misses the client SYN, a server→client packet creates the `Connection`, giving
+`src=server:443, dst=client:55410`.
+
+Two consequences follow:
+
+1. `service` is derived from `dst_port` (`feature_extractor.py:104`), which is
+   now an ephemeral port → falls through to **`other`**.
+2. `src_bytes` and `dst_bytes` are swapped relative to NSL-KDD's strictly
+   client→server record semantics.
+
+Measured impact:
+
+| Flow direction | Rows | Flagged attack |
+|---|---|---|
+| Backwards (source = well-known port) | 378 | **253 (66.9%)** |
+| Normal direction | 1,387 | 675 (48.7%) |
+
+Backwards flows break down as R2L 189, U2R 55, DoS 9, Normal 125.
+
+**189 of 211 total R2L alerts (89.6%) and 55 of 95 U2R alerts (57.9%) are
+produced by this bug.** Every CRITICAL "R2L at 98.3% confidence" in the feed is
+the same artifact: a server→client flow mislabelled `service=other` with
+reversed byte counts.
+
+The `other` service bucket is the visible symptom — 301 of its 460 rows (65%)
+are alerts:
+
+| Service | Verdict | Count |
+|---|---|---|
+| `other` | R2L | 197 |
+| `other` | U2R | 95 |
+| `other` | DoS | 9 |
+| `other` | Normal | 159 |
+
+**FIXED.** `_client_is_source()` now resolves direction from the ports alone,
+never from arrival order: a recognised service port marks the server; otherwise
+the lower port does; ports equal (ICMP 0/0, mDNS 5353) tie-break on IP so both
+halves still collapse to one key. Verified in
+`tests/test_feature_extractor.py` — a server-first packet now yields one
+connection with `service=http_443s` and correctly attributed bytes, where it
+previously yielded `service=other` with the byte counts swapped.
+
+No prediction is offered for how far this drops the alert count. An earlier
+draft estimated "-253 alerts"; that was unfounded, because corrected flows do
+not become Normal — they become `http_443s`, which has its own problem (§7b).
+The real figure requires a fresh capture.
+
+### 7b. Bug — `http_443s` matches nothing in the model's vocabulary
+
+601 alerts are `http_443s → DoS`. **58% of all HTTPS traffic was classified as
+a denial-of-service attack** (601 DoS vs 442 Normal vs 12 Probe).
+
+> **Correction.** An earlier version of this section attributed these alerts to
+> expired `count` thresholds — the claim that NSL-KDD learned ">20 connections
+> in 2 seconds means DoS" while modern browsers do that routinely. That was
+> inferred from a confidence gradient across one burst and **it is wrong**.
+> Sweeping `count` from 1 to 50 on real NSL-KDD rows barely moves the
+> prediction (200/200 stay Normal at every value ≥10). The real cause is below.
+
+`feature_extractor.py` maps port 443 to the service label **`http_443s`**.
+NSL-KDD's actual label is **`http_443`** — no trailing `s`. The invented label
+matches no column in `feature_columns.pkl`, so at inference:
+
+1. `pd.get_dummies` creates a `service_http_443s` column.
+2. Reindexing to the model's 70 known service columns **silently drops it**.
+3. Every HTTPS flow reaches the model with **all 70 service columns set to
+   zero** — not "service = HTTPS", but "service = nothing at all".
+
+**Measured, rather than assumed.** Checking every training row against the
+saved vocabulary in `feature_columns.pkl`:
+
+```
+train rows                                  : 125,973
+rows whose service IS in the vocabulary     : 125,973  (100.0000%)
+rows that would encode as all-70-zeros      :       0
+occurrences of 'http_443s' in the dataset   :       0
+
+test rows                                   :  22,544
+test rows with a service unseen in training :       0
+```
+
+The test set is 100% in-vocabulary too. **No benchmark number this project
+reports — accuracy, macro-F1, per-class recall — can detect this bug**, because
+the input pattern that triggers it never occurs during evaluation. It only
+appears on the wire. Same structural blind spot as §1.
+
+Zero out of 125,973. The all-zero pattern is guaranteed impossible by
+construction — one-hot encoding always sets exactly one column — but stating it
+as a measurement is the point: the model is not interpolating between known
+cases here, it is extrapolating into a region that held no training data at
+all. Softmax has no sixth output for "unlike anything I was trained on", so it
+answers confidently anyway.
+
+Scale, over the full alert log rather than one observation window
+(`logs/alerts_2026-08-24.jsonl`, 7,540 records, all `is_attack: true`):
+
+```
+http_443s : 5,318  (70.5%)
+other     : 2,122
+imap4     :   100
+```
+
+**70.5% of every alert this sensor has raised is HTTPS traffic classified from
+a vector carrying no service value.** *Caveat: this counts alerts, not
+connections — the log has no Normal rows, so it cannot give a false-positive
+rate on its own. The per-window rates are in §7e.*
+
+This is the same failure class as §1: a silent train/serve mismatch that
+produces confident output instead of an error.
+
+**Correcting the typo would make things worse, not better.** NSL-KDD's real
+`http_443` label is **523 of 530 rows `neptune`** — 98.7% SYN flood. In 1999
+almost nothing benign ran on 443, so the dataset has no concept of normal
+HTTPS. Mapping live HTTPS traffic onto that label would map it onto a class
+that is essentially defined as an attack.
+
+**That part is a genuine dataset validity limit** and cannot be tuned away:
+NSL-KDD cannot represent benign HTTPS, and benign HTTPS is the majority of
+modern traffic. The honest fix is a modern dataset, not a threshold.
+
+### 7d. Why the false positives are R2L and U2R specifically
+
+The reversed flows of §7a are off-distribution — they cannot occur in NSL-KDD.
+A softmax has no "I don't know" output, so the model must assign them to one of
+five classes. Which one is decided by which decision regions are largest.
+
+Training data says these flows should be Normal or Probe. `service=other` in
+KDDTrain+ is **Normal 2,604 / Probe 1,689 / R2L 5 / U2R 3** — R2L is 0.1% of
+it. Yet the live model called them R2L and U2R.
+
+Measured directly: for one reversed flow from the dashboard, the **20 nearest
+real training rows are 18 Normal, 1 R2L, 1 U2R** — and the model predicted
+**U2R at 89.5% confidence**.
+
+The cause was SMOTE. See §9.
+
+### 7c. Handshake-only flows scored as complete sessions
+
+456 connections carried exactly `20B / 32B` — bare TCP header pairs, i.e. a
+SYN/SYN-ACK with no payload. **364 of them (79.8%) were flagged**, many as U2R
+at >96% confidence.
+
+These are incomplete or aborted handshakes being scored as if they were
+finished sessions with meaningful byte counts.
+
+**FIXED.** The cause was `len(pkt[IP].payload)`, which measures the whole
+transport segment — TCP/UDP header included. NSL-KDD counts application data
+only, so a bare SYN registered 20 bytes it never carried and every flow was
+inflated by header bytes. Now measured as `len(pkt[TCP].payload)` /
+`len(pkt[UDP].payload)`. Verified: a SYN/SYN-ACK pair now reports 0/0 bytes.
+
+### 7e. Post-fix measurement
+
+Re-measured after §7a and §7c were fixed. 453 connections over ~5 minutes.
+
+Note on method: a running sensor holds its code in memory from process start,
+so `app.py` was **restarted** (18:24:05) after the last code change (16:33:40).
+Without that restart the measurement would have silently reported pre-fix
+behaviour on a dashboard that looked perfectly healthy.
+
+**The two targeted fixes worked:**
+
+| Target | Before | After |
+|---|---|---|
+| R2L alerts (§7a direction bug) | 12.0% of connections | **0.7%** |
+| `20B/32B` phantom sessions (§7c) | 456 rows, 364 flagged | **0** |
+
+**The headline rate did not improve — it went 52.6% → 58.9%.**
+
+That is a change in composition, not a regression. **82% of all alerts are now
+`http_443s`** (219 of 267: DoS 178, Probe 41) — §7b, which was never fixed.
+Removing the other causes left HTTPS as nearly the whole remainder.
+
+**This comparison is not apples-to-apples.** 453 connections over ~5 minutes
+versus 1,765 over ~11, with a different traffic mix and a more HTTPS-heavy
+sample. The per-cause figures above are sound; the 52.6% → 58.9% headline is
+not, and should not be quoted as a before/after.
+
+**Projected residual.** Excluding `http_443s` and zero-payload flows:
+
+```
+32 alerts / 453 connections = 7.1%
+```
+
+So fixing §7b plus the zero-byte flows should land the system near 7%, not
+near 50%. That is a projection from this sample, not a measurement.
+
+**What the residual consists of.** All 45 U2R alerts carry `service='other'`:
+
+| Count | Traffic |
+|---|---|
+| 23 | mDNS / Bonjour discovery (5353) |
+| 17 | Google FCM push (5228) |
+| 4 | ICMP |
+| 1 | Apple push (5223) |
+
+Modern background chatter that did not exist in 1999. It lands in `other` with
+tiny payloads and falls into the SMOTE-inflated U2R region described in §9 —
+the same mechanism as §7d, reached by different inputs.
+
+**New issue found: zero-payload flows are still classified.** 52 connections
+carried no application data in either direction; 39 were flagged (DoS 23,
+U2R 14, R2L 2). The §7c fix corrected their byte counts from a phantom 20/32
+to a truthful 0/0, but they are still emitted as connections and scored. A
+flow with no payload is a handshake or a teardown, not a session, and NSL-KDD
+contains almost no such records — so every verdict on one is an
+off-distribution guess.
+
+### What works
+
+The dashboard software itself is sound. SSE streaming, severity colouring,
+MITRE ATT&CK mapping, per-alert detail, and CSV export all functioned correctly
+throughout. The defects are in detection semantics, not the application.
+
+---
+
+## 9. SMOTE vs class-weighted loss — the benchmark and the deployment disagree
+
+**Motivation.** §7d showed SMOTE inflated the R2L and U2R decision regions:
+
+| Class | Real samples | After SMOTE | Factor |
+|---|---|---|---|
+| Normal | 53,921 | 53,921 | 1.0× |
+| DoS | 36,747 | 53,921 | 1.5× |
+| Probe | 9,299 | 53,921 | 5.8× |
+| R2L | 771 | 53,921 | 69.9× |
+| **U2R** | **41** | 53,921 | **1,315×** |
+
+SMOTE creates synthetic minority samples by interpolating between real ones —
+53,880 synthetic U2R points from 41 real ones. Those interpolated regions
+correspond to no observed traffic, and off-distribution inputs land in them.
+
+**Hypothesis (mine).** Replacing SMOTE with inverse-frequency class-weighted
+loss should reach the same class balance *without inventing data points*, so
+decision boundaries would be drawn from real samples only and off-distribution
+false positives would fall.
+
+Verified before training that the weighting hits the same target: every class
+ends with identical effective gradient mass (weight × count = 193.5), and a
+U2R:Normal weight ratio of 1315:1 — matching SMOTE's 1,315× factor exactly.
+
+**Result on the benchmark — slightly better:**
+
+| Metric | SMOTE | Class-weighted |
+|---|---|---|
+| Accuracy | 78.43% | **79.43%** |
+| **Macro-F1** | 0.59 | **0.60** |
+| Weighted-F1 | 0.76 | **0.79** |
+| DoS F1 | 0.88 | 0.87 |
+| Normal F1 | 0.81 | **0.84** |
+| Probe F1 | 0.75 | **0.78** |
+| R2L F1 | 0.35 | **0.41** |
+| U2R F1 | 0.18 | **0.11** |
+
+**Result on false positives — substantially worse. The hypothesis was wrong.**
+
+Test 1 — U2R precision on `KDDTest+` collapsed from 0.17 to **0.06** while
+recall rose 0.19 → 0.48. Translated to counts: false U2R predictions rose from
+~63 to **~501**.
+
+Test 2 — take 5,000 **real benign** rows and add increasing Gaussian noise;
+measure how readily each model calls them an attack:
+
+| Noise σ | SMOTE flagged | Class-weighted flagged |
+|---|---|---|
+| 0.00 (unperturbed) | 1.8% | **4.5%** |
+| 0.25 | 3.9% | 6.5% |
+| 0.50 | 4.1% | 9.9% |
+| 1.00 | 6.3% | **22.9%** |
+| 2.00 | 12.5% | **47.3%** |
+
+The class-weighted model is 2–4× more eager to call benign traffic an attack at
+every noise level — **including at zero noise on clean, in-distribution rows**.
+
+Test 3 — on uniform off-distribution probes, R2L's share rose from 11.7% to
+**57.8%** (true base rate 0.9%).
+
+**Why the hypothesis failed.** Class weighting has no anchor. It tells the
+model "missing R2L costs 70× more than a false R2L," so the model expands R2L
+to cover any uncertain territory. SMOTE's synthetic points at least sit on
+line segments between real samples — an inflated region, but a *bounded* one.
+Weighting tilts the boundary globally with nothing constraining how far.
+
+**Caveat.** The comparison is not perfectly clean. Weighting the loss also
+weights the validation loss, which changed the early-stopping criterion: the
+weighted run stopped at epoch 24 with best weights at epoch 12, versus epoch 45
+and best-at-33 for SMOTE. Some of the gap may be undertraining rather than the
+weighting itself. Three independent tests agreeing makes the direction solid;
+the magnitudes are less certain.
+
+### 9a. Testing a gentler weighting — the effect is not proportional
+
+If weighting causes the problem, a milder weighting should cause less of it.
+Square-root weighting (`1/√n`) keeps the same class ordering but compresses the
+U2R:Normal ratio from **1315:1 to 36:1** — a 36-fold reduction in how hard the
+model is pushed toward rare classes.
+
+To make this run comparable, `train.py` was also changed so that **validation
+always uses an unweighted criterion** regardless of the training scheme. Early
+stopping now measures the same quantity in every run, removing the confound
+noted above. The sqrt run stopped at epoch 54, in the same range as SMOTE's 45.
+
+**Benchmark — all three are indistinguishable:**
+
+| | SMOTE | sqrt (36:1) | inverse (1315:1) |
+|---|---|---|---|
+| Accuracy | 78.43% | 79.26% | 79.43% |
+| **Macro-F1** | **0.59** | **0.60** | **0.60** |
+| R2L F1 | 0.35 | 0.35 | 0.41 |
+| U2R F1 | 0.18 | 0.14 | 0.11 |
+
+**False positives — a 3.8× spread:**
+
+Percentage of 5,000 **real benign** rows called an attack:
+
+| Noise σ | SMOTE | sqrt (36:1) | inverse (1315:1) |
+|---|---|---|---|
+| 0.00 | **1.8%** | 2.4% | 4.5% |
+| 0.25 | **3.4%** | 6.9% | 6.5% |
+| 0.50 | **4.2%** | 9.4% | 9.9% |
+| 1.00 | **5.7%** | 20.6% | 22.9% |
+| 2.00 | **12.5%** | 38.6% | 47.3% |
+
+**The 36× reduction in weight ratio bought almost nothing.** At every noise
+level from 0.25 upward, sqrt tracks inverse closely (6.9 vs 6.5, 9.4 vs 9.9,
+20.6 vs 22.9) and sits nowhere near SMOTE.
+
+So the effect is **not proportional to weighting strength**. It behaves like a
+switch, not a dial: *any* loss weighting expands the minority regions, and
+making it gentler does not meaningfully walk that back.
+
+That supports the mechanism proposed above. Weighting has no anchor — even a
+modest cost asymmetry tilts the boundary outward wherever the model is
+uncertain, and uncertain territory is large. SMOTE's synthetic points, whatever
+else is wrong with them, are pinned to line segments between real samples, so
+the region they create is bounded by real data.
+
+### 9b. Conclusion
+
+**Macro-F1 cannot tell these three models apart** — 0.59, 0.60, 0.60. On the
+metric this project reports, the choice of balancing method is a coin flip.
+
+The same three models differ by **3.8×** in how often they flag benign traffic.
+
+That is the sharpest result in this project: *the headline metric is blind to
+the property that dominates the deployed system's behaviour.* Reporting
+macro-F1 alone would have made this decision look like it didn't matter.
+
+**SMOTE is the right choice here** — best false-positive behaviour at every
+noise level, at no measurable benchmark cost. Not because resampling is
+inherently better, but because it is measurably better *for this system, on
+this traffic*.
+
+Neither method addresses the root cause, which remains §7a and §7b.
+
+### 9c. Methodology note — the first timed arm on MPS is not trustworthy
+
+While timing a later experiment, a probe reported that training **with** SMOTE
+was 10× *faster per epoch* than without it — despite SMOTE supplying 2.67× more
+data. That is not something more data can do, so the number was measuring
+something other than what it claimed.
+
+Re-running the identical probe with the two arms **swapped** isolated it:
+
+| probe order | arm | batches/epoch | s/epoch | ms/batch |
+|---|---|---:|---:|---:|
+| no-SMOTE first | no SMOTE | 788 | 79.12 | **100.41** |
+| no-SMOTE first | SMOTE | 2,107 | 7.98 | 3.79 |
+| SMOTE first | SMOTE | 2,107 | 7.79 | 3.70 |
+| SMOTE first | no SMOTE | 788 | 2.91 | 3.69 |
+
+Per-batch cost is constant at **~3.7 ms** in three of four cells. The single
+outlier is whichever arm ran first in a fresh process. PyTorch's MPS backend
+compiles and caches kernels on first use; one warm-up epoch of 788 batches did
+not finish that compilation, while the SMOTE arm's 2,107-batch warm-up did —
+which is why the artifact appeared in only one ordering.
+
+**Consequences for how this repo measures things:**
+
+1. Per-epoch wall time on MPS is meaningless unless the arm order is swapped or
+   warm-up is sized in *batches*, not epochs.
+2. SMOTE's real cost is exactly its batch ratio (2,107 / 788 = **2.67×** per
+   epoch), plus roughly double the epochs before early stopping — about **5×**
+   end to end. The 10× "speedup" was an artifact.
+3. This nearly caused a real error: the artifact was briefly used as grounds to
+   drop SMOTE from an experiment, i.e. to change what was being measured on the
+   basis of a number that was wrong.
+
+*Caveat: this measures wall time on one Apple Silicon machine with `app.py`
+sniffing in the background at ~11% CPU. It says nothing about model quality —
+identical training, different clock.*
+
+---
+
+## 10. One-hot vs numeric encoding of `service` — no measurable difference
+
+**Question.** `service` is a categorical field one-hot encoded into 70 of the
+model's 109 input columns — 64% of the input width. Would encoding it as a
+single integer (0–69, alphabetical) instead cost accuracy?
+
+**Setup.** Six runs: two encodings × three seeds (42, 7, 1234). Everything else
+held identical — same loader, same `live` feature profile, same architecture,
+same optimizer, schedule and early-stopping rule. `protocol_type` and `flag`
+stay one-hot in both arms, so the only variable is `service`. The ordinal
+mapping is fitted on **train only**, with unseen values falling to a sentinel,
+so the arm does not leak test vocabulary.
+
+| arm | seed | dims | test acc | macro-F1 | DoS | Normal | Probe | R2L | U2R | epochs |
+|---|---|---|---|---|---|---|---|---|---|---|
+| one-hot | 42 | 109 | 0.7795 | 0.5445 | 0.877 | 0.800 | 0.766 | 0.280 | 0.000 | 47 |
+| one-hot | 7 | 109 | 0.7722 | 0.5399 | 0.875 | 0.793 | 0.731 | 0.301 | 0.000 | 80 |
+| one-hot | 1234 | 109 | 0.7623 | 0.5256 | 0.876 | 0.782 | 0.705 | 0.266 | 0.000 | 62 |
+| ordinal | 42 | 40 | 0.7780 | 0.5354 | 0.878 | 0.805 | 0.719 | 0.275 | 0.000 | 79 |
+| ordinal | 7 | 40 | 0.7812 | 0.5400 | 0.876 | 0.807 | 0.754 | 0.263 | 0.000 | 41 |
+| ordinal | 1234 | 40 | 0.7697 | 0.5237 | 0.875 | 0.799 | 0.687 | 0.257 | 0.000 | 61 |
+
+```
+test accuracy   one-hot 0.7713 +/- 0.0086   ordinal 0.7763 +/- 0.0059   gap +0.50 pp
+macro-F1        one-hot 0.5367 +/- 0.0099   ordinal 0.5330 +/- 0.0084   gap -0.36 pp
+```
+
+**The two arms are indistinguishable.** Their ranges overlap on both metrics,
+the gaps point in *opposite directions* (ordinal wins on accuracy, loses on
+macro-F1), and both gaps are smaller than the 1.72 pp seed spread measured in
+§2. Welch t-test: p = 0.46 (accuracy), p = 0.65 (macro-F1).
+
+Per-class the largest movements — Normal +1.24 pp, Probe −1.39 pp, R2L
+−1.72 pp — are all within that same seed noise and do not survive as findings.
+
+**The epoch confound was checked and dismissed.** One-hot ran 47/80/62 epochs,
+ordinal 79/41/61. The counts interleave with no arm-wise pattern; epoch count
+tracks the seed, not the encoding.
+
+**What this does and does not establish.**
+
+Ordinal matches one-hot while using **40 input dimensions instead of 109** and
+**54,789 parameters instead of 72,453** — 24% fewer, all of the difference in
+layer 1. On NSL-KDD's benchmark, 69 of the model's 109 input columns are
+carrying no measurable information.
+
+That is a statement about the benchmark, not a recommendation. **The project
+should stay on one-hot**, for a reason unrelated to accuracy: an unrecognised
+service under one-hot produces an all-70-zeros vector, a state that occurs in
+0 of 125,973 training rows (§7b) and can therefore be *detected* with
+`service_columns.sum() == 0`. That test is the basis of the proposed "refuse to
+classify" gate. Ordinal has no such state — every unknown must be assigned an
+integer, which lands adjacent to real categories on the number line and is
+indistinguishable from them downstream. **A tie on accuracy is decided by which
+option preserves the ability to detect the failure, and one-hot is the only one
+that does.**
+
+*Caveats.* (1) Both arms were trained **without SMOTE** (for runtime; see §9c),
+so absolute values are not comparable to the shipped 78.43%, and U2R F1 is 0.000
+in every run — with 52 unresampled training rows the model never predicts the
+class. Whether the encodings would also tie *with* SMOTE is untested. (2) The
+architecture was not width-matched, so ordinal ran with 24% fewer parameters;
+this is harmless given ordinal did not lose, but would confound a loss. (3) The
+test set is **100% in-vocabulary** (§7b), so neither arm was evaluated on the
+unknown-service condition that motivates the whole question. This experiment
+measures in-distribution behaviour only — it cannot speak to `http_443s`.
+
+---
+
+## 8. Open issues
+
+Known, unfixed at time of writing:
+
+| Issue | Location | Severity |
+|---|---|---|
+| **`http_443s` matches no model vocabulary** | `feature_extractor.py:28` | **High** — 82% of remaining alerts; see §7b, §7e |
+| **Zero-payload flows are still classified** | `feature_extractor.py` | **High** — 39 of 52 flagged; see §7e |
+| Modern protocols (mDNS, FCM, QUIC) have no NSL-KDD equivalent | `feature_extractor.py:28` | Medium — the 7.1% residual in §7e |
+| Alert log records only attacks, and omits count/rate features | `app.py` | Medium — only **6 of 28** live features are recoverable from an alert record (`duration`, `protocol_type`, `service`, `flag`, `src_bytes`, `dst_bytes`); the 22 missing are `land`, `wrong_fragment`, `urgent` and every `count`/rate/`dst_host_*` field. Combined with 0 Normal rows, this blocks offline re-analysis. Worked around with `IDS_FEATURE_DUMP` |
+| Hardcoded `input_dim=122` in sanity check | `model.py:68` | Low — stale, live profile is 109 |
+| Docstring says port 5000, actual default 8080 | `app.py:16` | Low |
+| Four `__pycache__/*.pyc` files tracked in git | repo root | Low |
+| `saved_model/feature_profile.json` untracked | `saved_model/` | Low |
+
+### Not yet committed
+
+All work described above is uncommitted on branch
+`live-feature-profile-and-gateway`. `origin/main` remains at `1c85dda` — the
+pre-gateway state containing the unservable 122-dim model.
+
+---
+
+## Summary
+
+The project's defensible claim is not its accuracy score. It is this sequence:
+
+1. Trained a model to 78.43% accuracy / 0.59 macro-F1 on NSL-KDD.
+2. Found it could not be served — 13 of its 41 input features are unobservable
+   at runtime (§1).
+3. Rebuilt the feature contract, made mismatch fail closed, and established
+   that the fix was free (§2, §3).
+4. Removed a class-weighting path that had never done anything, verifying
+   bit-identical loss before deleting (§4).
+5. Discovered the in-repo test harness was validating its own authorship
+   rather than the model, and deleted it (§6).
+6. Deployed against real traffic and measured a **52.6% false positive rate**,
+   then attributed it: a connection-direction bug (§7a, fixed), a byte-counting
+   bug (§7c, fixed), and a service label that matches nothing in the model's
+   vocabulary (§7b, no clean fix — NSL-KDD cannot represent benign HTTPS).
+7. Tested four class-balance strategies and found **macro-F1 could not tell
+   them apart (0.59-0.60) while their false-positive rates differed 3.8x**
+   (§9).
+
+Steps 6 and 7 are the ones worth leading with. Benchmark numbers are common; a
+measured deployment gap with an attributed root cause is not, and neither is a
+demonstration that the headline metric is blind to the property that decides
+whether the system is usable.
+
+**Current state.** §7a and §7c are fixed and covered by regression tests. The
+52.6% figure predates those fixes and has not been re-measured; it is not
+known what the rate is now. §7b remains, and it was the largest single bucket
+(601 of 928 alerts).
