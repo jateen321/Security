@@ -3,13 +3,18 @@ Train the Intrusion Detection System neural network on the NSL-KDD dataset.
 
 Improvements over baseline:
   - Live profile excludes 13 unobservable NSL-KDD content/session fields
-  - SMOTE oversampling for minority classes (R2L, U2R)
-  - Class-weighted CrossEntropyLoss
+  - SMOTE oversampling for minority classes (R2L, U2R). --class-balance
+    selects the strategy; SMOTE is the default because it measured the lowest
+    false-positive rate on real benign traffic, not by convention. The loss-
+    weighting alternatives are kept selectable so findings.md §9 stays
+    reproducible.
   - Cosine Annealing LR scheduler
-  - Early stopping based on validation loss
+  - Early stopping on unweighted validation loss, so runs using different
+    balance strategies stop on a comparable criterion
 
 Usage:
     python train.py --feature-profile live
+    python train.py --feature-profile live --class-balance sqrt
 
 Outputs:
     - Saved model  → saved_model/ids_model.pth
@@ -24,7 +29,6 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
-from imblearn.over_sampling import SMOTE
 
 import matplotlib
 matplotlib.use("Agg")
@@ -61,6 +65,27 @@ def set_seed(seed):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def compute_class_weights(class_counts, scheme):
+    """
+    Per-class loss weights, normalised so the mean weight is 1.0 (which keeps
+    the loss on the same scale as an unweighted run, so the learning rate stays
+    comparable between schemes).
+
+    scheme:
+      "smote"   — no weighting; SMOTE has already equalised the classes.
+      "none"    — no weighting; the majority classes dominate the gradient.
+      "sqrt"    — 1/sqrt(n). Same ordering as inverse frequency but compressed:
+                  a 1315:1 count ratio becomes sqrt(1315) ~ 36:1.
+      "inverse" — 1/n. Equalises total gradient mass per class, the same
+                  balance target SMOTE resampling reaches.
+    """
+    if scheme in ("none", "smote"):
+        return None
+    counts = np.maximum(class_counts, 1.0)
+    weights = 1.0 / (np.sqrt(counts) if scheme == "sqrt" else counts)
+    return weights / weights.sum() * len(counts)
 
 
 def plot_history(history, save_path):
@@ -147,7 +172,7 @@ def validate(model, loader, criterion):
     return total_loss / total, correct / total
 
 
-def main(feature_profile=DEFAULT_FEATURE_PROFILE):
+def main(feature_profile=DEFAULT_FEATURE_PROFILE, class_balance="smote"):
     set_seed(SEED)
 
     # ── 1. Preprocess ────────────────────────────────────────────────
@@ -174,18 +199,24 @@ def main(feature_profile=DEFAULT_FEATURE_PROFILE):
     X_val_np = X_train[val_idx]
     y_val_np = y_train_idx[val_idx]
 
-    # ── 3. Apply SMOTE to training data ──────────────────────────────
-    print("\nApplying SMOTE oversampling to minority classes ...")
-    print(f"  Before SMOTE: {len(X_tr_np)} samples")
-    for cls in range(y_train.shape[1]):
-        print(f"    Class {cls}: {np.sum(y_tr_np == cls)} samples")
+    # ── 3. Correct the class imbalance ───────────────────────────────
+    # Exactly one strategy applies, never two. The original code ran SMOTE and
+    # inverse-frequency weighting together; because the weights were computed
+    # after SMOTE had already equalised the classes, every weight came out 1.0
+    # and the weighting silently did nothing for the whole life of the project.
+    # One flag, mutually exclusive values, so that cannot recur.
+    print(f"\nClass balance strategy: {class_balance}")
+    print("  Before:", {c: int(np.sum(y_tr_np == c)) for c in range(y_train.shape[1])})
 
-    smote = SMOTE(random_state=SEED, k_neighbors=3)
-    X_tr_np, y_tr_np = smote.fit_resample(X_tr_np, y_tr_np)
+    if class_balance == "smote":
+        # Chosen as the default on measured grounds, not by convention: it has
+        # the lowest false-positive rate on real benign traffic at every noise
+        # level tested, at no macro-F1 cost. See findings.md section 9.
+        from imblearn.over_sampling import SMOTE
 
-    print(f"  After SMOTE:  {len(X_tr_np)} samples")
-    for cls in range(y_train.shape[1]):
-        print(f"    Class {cls}: {np.sum(y_tr_np == cls)} samples")
+        smote = SMOTE(random_state=SEED, k_neighbors=3)
+        X_tr_np, y_tr_np = smote.fit_resample(X_tr_np, y_tr_np)
+        print("  After: ", {c: int(np.sum(y_tr_np == c)) for c in range(y_train.shape[1])})
 
     # Convert to tensors
     X_tr = torch.tensor(X_tr_np, dtype=torch.float32)
@@ -205,18 +236,32 @@ def main(feature_profile=DEFAULT_FEATURE_PROFILE):
     total_params = sum(p.numel() for p in model.parameters())
     print(f"Total parameters: {total_params:,}\n")
 
-    # ── Compute class weights (inverse frequency) ────────────────────
+    # ── Loss criterion ───────────────────────────────────────────────
+    # Weighting applies only to the weighting strategies. Under "smote" the
+    # classes are already equal, so weights would all be 1.0 — that is the
+    # no-op the original code shipped, and it stays impossible here.
     class_counts = np.bincount(y_tr_np, minlength=num_classes).astype(np.float32)
-    class_weights = 1.0 / (class_counts + 1e-6)
-    class_weights = class_weights / class_weights.sum() * num_classes
-    class_weights_tensor = torch.tensor(class_weights, dtype=torch.float32).to(DEVICE)
+    class_weights = compute_class_weights(class_counts, class_balance)
 
-    print("Class weights:")
-    for i, w in enumerate(class_weights):
-        print(f"  Class {i}: weight = {w:.4f}")
-    print()
+    if class_weights is None:
+        criterion = nn.CrossEntropyLoss()
+    else:
+        w_t = torch.tensor(class_weights, dtype=torch.float32).to(DEVICE)
+        ratio = class_weights.max() / class_weights.min()
+        print(f"Class weights ({class_balance}, mean-normalised, "
+              f"max:min {ratio:.0f}:1):")
+        for i, (w, n) in enumerate(zip(class_weights, class_counts)):
+            print(f"  Class {i}: {int(n):6d} samples -> weight {w:8.4f}")
+        print()
+        criterion = nn.CrossEntropyLoss(weight=w_t)
 
-    criterion = nn.CrossEntropyLoss(weight=class_weights_tensor)
+    # Validation always uses an UNWEIGHTED criterion, whatever the training
+    # scheme. Early stopping must measure the same quantity in every run, or
+    # runs stop at different epochs for reasons unrelated to what is being
+    # compared — which is exactly what confounded the first weighted run
+    # (stopped at epoch 24 vs 45 for SMOTE). See findings.md section 9.
+    val_criterion = nn.CrossEntropyLoss()
+
     optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS, eta_min=1e-6)
 
@@ -229,7 +274,7 @@ def main(feature_profile=DEFAULT_FEATURE_PROFILE):
     print(f"Training for up to {EPOCHS} epochs (early stop patience: {EARLY_STOP_PATIENCE}) ...")
     for epoch in range(1, EPOCHS + 1):
         train_loss, train_acc = train_one_epoch(model, train_loader, criterion, optimizer)
-        val_loss, val_acc = validate(model, val_loader, criterion)
+        val_loss, val_acc = validate(model, val_loader, val_criterion)
         scheduler.step()
 
         history["train_loss"].append(train_loss)
@@ -269,6 +314,7 @@ def main(feature_profile=DEFAULT_FEATURE_PROFILE):
         "input_dim": input_dim,
         "num_classes": num_classes,
         "feature_profile": feature_profile,
+        "class_balance": class_balance,
     }, model_path)
     print(f"\nModel saved to {model_path}")
 
@@ -282,7 +328,7 @@ def main(feature_profile=DEFAULT_FEATURE_PROFILE):
     y_te = torch.tensor(y_test_idx, dtype=torch.long)
     test_loader = DataLoader(TensorDataset(X_te, y_te), batch_size=BATCH_SIZE)
 
-    test_loss, test_acc = validate(model, test_loader, criterion)
+    test_loss, test_acc = validate(model, test_loader, val_criterion)
     print(f"\nTest Loss    : {test_loss:.4f}")
     print(f"Test Accuracy: {test_acc:.4f}")
 
@@ -295,4 +341,13 @@ if __name__ == "__main__":
         default=DEFAULT_FEATURE_PROFILE,
         help="live excludes content fields unavailable to runtime sensors",
     )
-    main(parser.parse_args().feature_profile)
+    parser.add_argument(
+        "--class-balance",
+        choices=["smote", "inverse", "sqrt", "none"],
+        default="smote",
+        help="how to correct class imbalance. smote resamples (default, "
+             "lowest false-positive rate); inverse/sqrt weight the loss "
+             "instead; none leaves it uncorrected. See findings.md section 9",
+    )
+    args = parser.parse_args()
+    main(args.feature_profile, args.class_balance)
