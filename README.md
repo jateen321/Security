@@ -1,212 +1,239 @@
-# Neural Network-based Intrusion Detection System
+# Network Intrusion Detection System — NSL-KDD, PyTorch, and what happened when it met real traffic
 
-A deep learning approach to real-time network intrusion detection using **PyTorch** and the **NSL-KDD** dataset. Features a live dashboard with packet capture, MITRE ATT&CK mapping, and threat severity classification.
+A five-class intrusion detector (DoS / Probe / R2L / U2R / Normal) trained on
+**NSL-KDD**, served through a live packet sniffer and an inline reverse-proxy
+gateway with a real-time dashboard.
 
-## Project Structure
+It scores **78.43% accuracy, macro-F1 0.59** on the held-out benchmark.
 
-```
-Security/
-├── data/                      # Dataset (auto-downloaded)
-├── saved_model/               # Trained model and preprocessing artifacts
-├── results/                   # Evaluation plots (ROC, PR curves, etc.)
-├── logs/                      # Alert logs (JSONL, auto-generated)
-├── templates/
-│   └── dashboard.html         # Live monitoring dashboard
-├── static/
-│   └── style.css              # Dark cybersecurity theme
-├── download_dataset.py        # Download NSL-KDD dataset
-├── preprocess.py              # Data preprocessing pipeline
-├── feature_schema.py          # Offline/live feature contracts
-├── model.py                   # Neural network architecture (BatchNorm)
-├── train.py                   # Training with SMOTE + early stopping
-├── evaluate.py                # Evaluation + ROC/PR curves
-├── predict.py                 # Classify single samples
-├── feature_extractor.py       # Live packet capture + feature extraction
-├── app.py                     # Flask web app with live dashboard
-├── gateway.py                 # Inline reverse-proxy sensor
-├── requirements.txt           # Python dependencies
-└── README.md
-```
+Then it was pointed at real network traffic and flagged **33.6% of ordinary
+browsing as an attack.**
 
-## Deployment Modes
+Most of the engineering in this repo is about that second number: finding out
+why, fixing what was fixable, and being precise about what wasn't. The full
+record — including three hypotheses of mine that measurement destroyed — is in
+**[findings.md](findings.md)**.
 
-The IDS runs in two independent tiers so the **monitoring console** and the
-**protected application** are cleanly separated.
+---
 
-### Mode A — Local packet sniffer (single machine)
+## The part worth reading
 
-The dashboard captures and classifies traffic on its own network interface.
-Good for monitoring the host it runs on.
+A model can be correct on its benchmark and still be wrong in deployment, for
+reasons the benchmark is structurally unable to show you. Four examples from
+this project:
 
-```bash
-sudo venv/bin/python app.py        # dashboard + live sniffer, port 8080
-```
+**1. The model could not be served at all.** It was trained on all 41 NSL-KDD
+fields, 13 of which describe authenticated session content — failed logins,
+file creation, root-shell access. A packet sniffer cannot observe those,
+especially under TLS, so serving code filled them with zeros. Training and
+serving silently disagreed. Fixed by making the feature contract explicit
+(`feature_schema.py`) and having the app **refuse to load** a model it cannot
+feed. Dropping those 13 fields cost nothing: 77.80% → 78.43%.
 
-### Mode B — Reverse-proxy gateway (protect an app by URL)
+**2. Connections were recorded backwards.** Direction was decided by whichever
+packet arrived first, so if the sensor attached mid-session and saw a server
+response first, a download was recorded as a large upload. This alone accounted
+for **189 of 211 R2L alerts** in one live capture. Direction is now derived
+from the ports themselves.
 
-Passive sniffing can only see traffic that crosses its own NIC, so it **cannot**
-observe attacks against a remote app you don't host. To protect an application
-addressed by a URL, the IDS must sit *inline*. `gateway.py` is a WAF-style
-reverse proxy: traffic flows through it to the target, it derives NSL-KDD
-traffic features per connection, classifies them, and streams alerts to the
-dashboard console running as a separate service.
+**3. Every HTTPS connection reached the model with no service value.**
+`service` is one-hot encoded across 70 columns, so a known service sets exactly
+one. Port 443 was mapped to the label `http_443s`, which matches **no** column
+— pandas' `reindex` drops unknown columns silently — so all 70 arrived as zero.
+That pattern occurs in **0 of 125,973** training rows. Softmax has no "I don't
+know" output, so the model answered confidently anyway: **89.9% of every alert
+this sensor raised was HTTPS traffic.**
 
-```
-attacker/client ─▶ GATEWAY (gateway.py, :8081) ─▶ PROTECTED APP (target URL)
-                        │
-                        ▼  POST /ingest
-                   DASHBOARD CONSOLE (app.py, :8080)
-```
+**4. The headline metric was blind to the thing that mattered.** Comparing four
+class-balancing strategies gave macro-F1 of 0.59 / 0.60 / 0.60 — indistinguishable.
+The same models differed by **3.8×** in how often they flagged benign traffic.
+Reporting macro-F1 alone would have made that decision look like it didn't matter.
 
-```bash
-# 1. Dashboard as a pure console (no local sniffer):
-SNIFFER_ENABLED=0 python app.py
+## Abstention: the design decision I'd defend in an interview
 
-# 2. Gateway pointing at the app to protect:
-PROTECTED_URL="https://your-app.example.com" python gateway.py
+For (3), the tempting fix is mapping port 443 to a real label. It loses. NSL-KDD's
+actual `http_443` is **523 of 530 rows `neptune`** — mapping browsing onto it
+labels your web traffic a SYN flood. Mapping to `http` asserts TLS traffic is
+1999 cleartext HTTP.
 
-# 3. Send traffic through the gateway instead of directly to the app:
-#    http://localhost:8081/  ->  forwarded to PROTECTED_URL
-#    Set/change the target live at  http://localhost:8081/__ids/config
+So instead the classifier **refuses to answer**:
+
+```python
+# app.py — before scaling, because StandardScaler subtracts each column's
+# training mean and turns the all-zero block all-nonzero (0.0 -> -5.77)
+if df[service_cols].values.sum() == 0:
+    return "Unknown", 0.0, {c: 0.0 for c in label_encoder.classes_}
 ```
 
-### Live feature contract
+`Unknown` is deliberately a **third state**, not `Normal` — calling it normal
+asserts the traffic is benign, which the model equally cannot support.
 
-NSL-KDD fields 10-22 describe authenticated sessions and host activity, such
-as failed logins, file creation, and root-shell access. Packet headers and a
-generic HTTP proxy cannot observe those values reliably, particularly under
-TLS. The production model therefore uses the **live** profile: 28 observable
-network-flow fields. Those 13 content fields are excluded during training and
-inference instead of being filled with misleading zero values.
+A separate experiment ([findings.md §10](findings.md)) found that encoding
+`service` as a single integer instead of 70 one-hot columns **ties on accuracy**
+(0.7763 ± 0.0059 vs 0.7713 ± 0.0086 over three seeds) while using 40 input
+dimensions instead of 109. The tie is broken here: ordinal encoding has no
+"no value" state, so this gate could not be written against it. *When two
+options tie on accuracy, the decision goes to the one that preserves your
+ability to detect the failure.*
 
-The application rejects a legacy full-feature model in live mode. Retrain with
-the live profile before starting either sensor. The **full** profile remains
-available only for comparable offline NSL-KDD experiments.
+---
 
 ## Quick Start
 
-### 1. Setup
-
 ```bash
-python3 -m venv venv
-source venv/bin/activate
+python3 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
-```
 
-### 2. Download dataset and train
-
-```bash
 python download_dataset.py
 python train.py --feature-profile live
 python evaluate.py
 ```
 
-For an offline 41-feature baseline:
-
 ```bash
-python train.py --feature-profile full
+sudo venv/bin/python app.py      # dashboard + live sniffer, port 8080
 ```
 
-### 3. Launch live dashboard
+Open **http://localhost:8080**. Run the tests with:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+## Deployment Modes
+
+### Mode A — Local packet sniffer
+
+The dashboard captures and classifies traffic on its own network interface.
 
 ```bash
 sudo venv/bin/python app.py
 ```
 
-Open **http://localhost:8080** in your browser.
+### Mode B — Reverse-proxy gateway
 
-## Live Dashboard Features
+Passive sniffing only sees traffic crossing its own NIC, so it **cannot**
+observe attacks against a remote app you don't host. To protect an application
+addressed by a URL, the IDS must sit *inline*.
 
-- **Real-time packet capture** — Captures and classifies network traffic using scapy
-- **Threat severity levels** — CRITICAL / HIGH / MEDIUM / INFO per connection
-- **MITRE ATT&CK mapping** — Each attack class mapped to ATT&CK techniques
-- **Threat level meter** — Dynamic threat assessment based on alert rate
-- **Alert logging** — Persistent JSONL audit trail in `logs/`
-- **CSV export** — Download all captured connections via `/api/export`
-- **Top communicator tracking** — Most active source and destination IPs
+```
+client ─▶ GATEWAY (gateway.py, :8081) ─▶ PROTECTED APP (target URL)
+              │
+              ▼  POST /ingest
+         DASHBOARD CONSOLE (app.py, :8080)
+```
 
-## MITRE ATT&CK Mapping
+```bash
+SNIFFER_ENABLED=0 python app.py                              # console only
+PROTECTED_URL="https://your-app.example.com" python gateway.py
+```
 
-| Attack Class | Tactic | Technique |
-|-------------|--------|-----------|
-| DoS | Impact | T1499 - Endpoint Denial of Service |
-| Probe | Reconnaissance | T1046 - Network Service Discovery |
-| R2L | Initial Access | T1078 - Valid Accounts / T1110 - Brute Force |
-| U2R | Privilege Escalation | T1068 - Exploitation for Privilege Escalation |
+Retarget live at `http://localhost:8081/__ids/config`.
 
-## Model Architecture
+## Live feature contract
+
+NSL-KDD fields 10–22 describe authenticated sessions and host activity. Packet
+headers and a generic HTTP proxy cannot observe them reliably. The production
+model uses the **live** profile: 28 observable network-flow fields, expanded to
+109 columns. Those 13 content fields are excluded from training *and* inference
+rather than filled with misleading zeros, and `require_live_compatible()` makes
+loading a full-profile model in live mode a hard error.
+
+## Model
 
 | Layer | Config |
 |-------|--------|
-| Dense + BatchNorm | 256 units, ReLU, Dropout 0.3 |
-| Dense + BatchNorm | 128 units, ReLU, Dropout 0.3 |
-| Dense + BatchNorm | 64 units, ReLU, Dropout 0.2 |
-| Dense | 32 units, ReLU |
-| Output | 5 classes (Softmax via CrossEntropy) |
+| Dense + BatchNorm | 256, ReLU, Dropout 0.3 |
+| Dense + BatchNorm | 128, ReLU, Dropout 0.3 |
+| Dense + BatchNorm | 64, ReLU, Dropout 0.2 |
+| Dense | 32, ReLU |
+| Output | 5 classes |
 
-**Training**: SMOTE + cosine LR + early stopping (best-weight restore)
-
-## API Endpoints
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/` | GET | Live monitoring dashboard |
-| `/ingest` | POST | Receive classified events from a remote gateway |
-| `/stream` | GET | SSE stream of classified connections |
-| `/api/stats` | GET | Current IDS statistics (JSON) |
-| `/api/mitre/<class>` | GET | MITRE ATT&CK details for attack class |
-| `/api/alert/<id>` | GET | Detailed alert information |
-| `/api/export` | GET | Export all connections as CSV |
+109 → 5, **72,453 parameters**. SMOTE, cosine LR, early stopping with
+best-weight restore. `--class-balance {smote,inverse,sqrt,none}` selects exactly
+one strategy; an earlier version applied SMOTE *and* class weighting together,
+which computed every weight as 1.0 and silently did nothing.
 
 ## Results
 
-Evaluated on the held-out `KDDTest+` split (22,544 connections). These are the
-deployment-relevant numbers: the **live** profile is what both sensors run.
+Held-out `KDDTest+` (22,544 connections), live profile.
 
-| Class | Precision | Recall | F1-Score | Support |
-|-------|-----------|--------|----------|---------|
+| Class | Precision | Recall | F1 | Support |
+|-------|-----------|--------|-----|---------|
 | DoS | 0.96 | 0.81 | 0.88 | 7,460 |
 | Normal | 0.70 | 0.95 | 0.81 | 9,711 |
 | Probe | 0.78 | 0.73 | 0.75 | 2,421 |
 | R2L | 0.85 | 0.22 | 0.35 | 2,885 |
 | U2R | 0.17 | 0.19 | 0.18 | 67 |
 
-**Accuracy**: 78.43% | **Macro-F1**: 0.59 | **Weighted-F1**: 0.76
-**Dataset**: NSL-KDD (125,973 train / 22,544 test) | 72,453 parameters,
-early-stopped at epoch 45
+**Accuracy 78.43% · Macro-F1 0.59 · Weighted-F1 0.76**
 
-Accuracy alone is a weak measure on this dataset — always predicting `Normal`
-scores 43% on the test split. Macro-F1 weights all five classes equally, so it
-cannot be inflated by ignoring the rare ones.
+Three caveats that belong next to those numbers:
+
+- **Accuracy is weak here.** Always predicting `Normal` scores **43%** on this
+  split. Macro-F1 weights all five classes equally and cannot be inflated by
+  ignoring the rare ones.
+- **78.43% is one seed's draw.** Three runs differing only in random seed span
+  **1.72 pp** (0.7623–0.7795). Any comparison inside ~2 pp is noise.
+- **Low R2L/U2R recall is the benchmark behaving as designed.** `KDDTest+`
+  deliberately contains attack variants absent from training — R2L is 0.79% of
+  the training split but 12.80% of test, and U2R has 52 training examples. R2L
+  precision 0.85 against recall 0.22 is the shape of it: when it fires it is
+  usually right, it just misses what it never saw.
 
 ### Cost of the live profile
 
-Dropping the 13 unobservable content fields did not cost offline accuracy,
-measured against the 41-feature baseline under identical hyperparameters
-(same seed, architecture, schedule — only the feature list differs):
+Same seed, architecture and schedule — only the feature list differs:
 
 | | Full (41 fields) | Live (28 fields) |
 |---|---|---|
 | Accuracy | 77.80% | **78.43%** |
-| DoS F1 | 0.89 | 0.88 |
-| Normal F1 | 0.81 | 0.81 |
 | Probe F1 | 0.72 | **0.75** |
 | R2L F1 | 0.23 | **0.35** |
 | U2R F1 | 0.24 | 0.18 |
 
 The excluded fields are near-constant zeros for most rows, so they carried
-little signal while adding 13 dimensions of noise. Removing them closes the
-train/serve gap at no measurable accuracy cost.
+little signal while adding 13 dimensions of noise.
 
-### Why R2L and U2R recall are low
+## Honest limitations
 
-This is the benchmark behaving as designed, not a pipeline defect. `KDDTest+`
-deliberately contains attack variants absent from training: R2L is 0.79% of
-the training split but 12.80% of the test split, and U2R has just 52 training
-examples. The detector is being scored on novel-attack generalisation.
+- **The abstention gate suppresses genuine HTTPS attacks along with the false
+  ones.** The capture used to develop it has no ground truth, so that cost is
+  **unmeasured, not zero**.
+- **Roughly 74% of live traffic now returns `Unknown`.** That is the accurate
+  statement of what a 1999-vintage dataset can do against modern encrypted
+  traffic — NSL-KDD contains no concept of benign HTTPS.
+- **The post-gate false-positive rate is predicted, not yet measured.** The
+  prediction is 153 alerts (3.4%), down from 1,514 (33.6%); confirming it needs
+  a sensor restart.
+- **The largest remaining source is `service='other'`** — mDNS, FCM, ICMP and
+  Apple push have no NSL-KDD equivalent. They are *in*-vocabulary, so the gate
+  correctly does not apply, and they need a separate fix.
+- **NSL-KDD is from 1998–99.** No amount of tuning makes it represent modern
+  traffic. The honest fix for deployment is a modern dataset.
 
-The gap is visible in the training logs — validation loss 0.035 (98.9%
-accuracy) against test loss 2.85 (78.4%). Validation is a random slice of the
-training distribution; the test set is not. R2L precision of 0.85 against
-recall of 0.22 shows the shape of it: when the model does flag R2L it is
-usually right, it simply misses attack types it never saw.
+## Tests
+
+```
+tests/test_feature_extractor.py     direction rules, byte attribution, handshakes
+tests/test_feature_schema.py        profile contracts, fail-closed model loading
+tests/test_unknown_service_gate.py  abstention, incl. that the check precedes scaling
+```
+
+18 tests, `python -m unittest discover -s tests`.
+
+## Project layout
+
+```
+feature_schema.py       offline/live feature contracts + fail-closed validation
+preprocess.py           loading, one-hot encoding, scaling, artifact persistence
+model.py                architecture
+train.py                training, class-balance strategies, early stopping
+evaluate.py             metrics, ROC/PR curves, confusion matrix
+feature_extractor.py    live packet capture → NSL-KDD feature vectors
+app.py                  Flask dashboard, classification worker, abstention gate
+gateway.py              inline reverse-proxy sensor
+findings.md             measured findings, failed hypotheses, open issues
+```
+
+**Stack**: PyTorch · scikit-learn · imbalanced-learn · scapy · Flask · pandas
+**Dataset**: NSL-KDD (125,973 train / 22,544 test)
