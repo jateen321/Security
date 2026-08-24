@@ -39,6 +39,11 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(BASE_DIR, "saved_model")
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
 
+# Optional: path to append every connection's full feature vector as JSONL.
+# Used to compare preprocessing choices offline against identical real traffic
+# (see findings.md 7b). Off unless set.
+FEATURE_DUMP = os.environ.get("IDS_FEATURE_DUMP", "")
+
 app = Flask(__name__)
 
 # ── Threat Intelligence Mapping ──────────────────────────────────────
@@ -229,6 +234,33 @@ def record_entry(entry):
     return entry
 
 
+def _dump_features(features, meta, predicted_class, confidence):
+    """
+    Append the complete feature vector for one connection to a JSONL file.
+
+    Enabled only when IDS_FEATURE_DUMP is set to a path. The regular alert log
+    records just the basic fields and only for attacks, which is not enough to
+    re-evaluate a classification offline: the count/rate features depend on the
+    whole connection stream, benign flows included. This dump captures every
+    connection with its full vector, so alternative preprocessing choices can
+    be compared against identical real traffic without recapturing.
+    """
+    if not FEATURE_DUMP:
+        return
+    try:
+        with open(FEATURE_DUMP, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "features": features,
+                "src_port": meta.get("src_port"),
+                "dst_port": meta.get("dst_port"),
+                "dst_ip": meta.get("dst_ip"),
+                "predicted_class": predicted_class,
+                "confidence": round(confidence, 4),
+            }) + "\n")
+    except (OSError, TypeError, ValueError):
+        pass  # instrumentation must never break the sensor
+
+
 def classification_worker(extractor, nn_model, scaler, label_encoder, feature_columns):
     """Background thread: poll the local packet sniffer, classify, and record."""
     while True:
@@ -240,6 +272,8 @@ def classification_worker(extractor, nn_model, scaler, label_encoder, feature_co
             predicted_class, confidence, all_proba = classify_connection(
                 features, nn_model, scaler, label_encoder, feature_columns
             )
+
+            _dump_features(features, meta, predicted_class, confidence)
 
             severity = SEVERITY_MAP.get(predicted_class, SEVERITY_MAP["Normal"])
             mitre = MITRE_MAPPING.get(predicted_class, MITRE_MAPPING["Normal"])
