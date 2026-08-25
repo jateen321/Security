@@ -228,7 +228,7 @@ tests/test_feature_schema.py        profile contracts, fail-closed model loading
 tests/test_unknown_service_gate.py  abstention, incl. that the check precedes scaling
 ```
 
-22 tests, `python -m unittest discover -s tests`.
+28 tests, `python -m unittest discover -s tests`.
 
 ## Project layout
 

@@ -1089,6 +1089,95 @@ which is a plausible false-positive driver worth testing separately.
 
 ---
 
+## 13. The live dashboard stopped updating after 200 connections
+
+Reported by an external reviewer; confirmed, and the effect is worse than
+reported — not intermittent loss but a permanent, deterministic stall.
+
+Two things were true at once. The SSE queue is a **sliding window**: newest
+kept, oldest evicted at 200. The SSE reader tracked its place with an
+**absolute list position**:
+
+```python
+last_idx = 0
+while True:
+    new_entries = classified_queue[last_idx:]
+    last_idx = len(classified_queue)
+```
+
+A positional cursor is only meaningful while the list never forgets anything.
+On the first eviction every surviving entry shifts down one index, so
+`last_idx` no longer names an event — and because `len()` is now pinned at
+200, it is re-pinned to 200 on every pass. `classified_queue[200:]` is `[]`
+forever.
+
+**Measured before the fix**, replaying the exact loop:
+
+```
+events produced : 600
+events delivered: 200
+first event silently dropped at #200
+final queue len 200, client last_idx 200 -> slice q[200:] = []
+```
+
+**Why it was invisible.** It requires the queue to *saturate*. Every manual
+run during development was shorter than 200 connections, so the feed always
+worked while anyone was watching; on a real interface 200 connections is about
+thirty seconds. Nothing errors — the socket stays open, the server keeps
+serving, the browser keeps waiting. There is no signal anywhere except the
+absence of new rows.
+
+**The fix.** Stop counting positions, start naming events. `record_entry`
+already assigns `entry["id"] = stats["total_connections"]` under `stats_lock`
+— monotonic, assigned once, never reused, so it survives eviction. The reader
+now filters on `id > cursor`, and the queue became a `deque(maxlen=200)` so
+the cap is enforced by the container rather than by a trim at the call site
+that a future edit could omit.
+
+Adding SSE's `id:` field also made `Last-Event-ID` work, so a reconnecting
+browser resumes instead of replaying the whole backlog as duplicates. The
+header must be read outside the generator — inside it, Flask's request context
+is already gone.
+
+**Verified end to end against a running dashboard** (`SNIFFER_ENABLED=0` on
+port 8099, driven through the real `/ingest` -> `record_entry` -> queue path):
+
+```
+ingested during test : 1,200      (queue cap 200 — saturated 6x)
+streamed             : 800 unique, ids 401..1200
+gaps inside range    : 0
+duplicates           : 0
+still delivering at the end: yes
+```
+
+Reconnect behaviour:
+
+| client | result |
+|---|---|
+| fresh | 200 events (full backlog) |
+| `Last-Event-ID: 1195` | 5 events, ids 1196–1200, nothing below the cursor |
+| `Last-Event-ID: 999999` | 0 events, correctly quiet |
+| `Last-Event-ID: not-a-number` | falls back to full backlog, no 500 |
+
+*Note on the first run of this test:* pushing all 600 events faster than the
+reader's 1 Hz poll delivered only ids 401–600. That is not the bug — it is a
+200-entry backlog behaving correctly under burst. The test was re-paced below
+the eviction rate so that continued delivery, not burst tolerance, was what
+got measured. Worth recording because the first result looked like a failure
+and was not.
+
+**Rejected alternative.** Keep the list and have each client store the last
+entry it saw, comparing by object identity or by value. That works but is
+O(queue) per poll with no ordering guarantee, and it breaks silently if two
+entries ever compare equal. The id already existed and is already unique;
+inventing a second notion of "where am I" would have been the worse read.
+
+Covered by `tests/test_sse_stream.py` (6 tests), including one that pins the
+original positional stall so the reasoning stays checkable, and one that
+asserts the queue's cap comes from `deque.maxlen` rather than a call-site trim.
+
+---
+
 ## 8. Open issues
 
 Known, unfixed at time of writing. Resolved in commit `514ea36`: stale `input_dim=122` in `model.py`, the port-5000 docstring in `app.py`, four tracked `__pycache__/*.pyc` files, and 632 pre-fix alert records in `logs/alerts_2026-03-0{8,9}.jsonl` (500 of them U2R, almost all false positives from §7a and §7b).

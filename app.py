@@ -24,7 +24,7 @@ import threading
 import csv
 import io
 from datetime import datetime
-from collections import defaultdict
+from collections import defaultdict, deque
 
 import numpy as np
 import pandas as pd
@@ -133,7 +133,13 @@ stats = {
 }
 stats_lock = threading.Lock()
 
-classified_queue = []
+# Bounded by the container, not by a trim at the call site: a plain list plus
+# `del queue[:-200]` shifts every surviving index down on eviction, which is
+# what silently broke /stream (see findings.md section 13). SSE readers now seek by
+# entry["id"] — monotonic, assigned once, never reused — so eviction cannot
+# move an event out from under a client's cursor.
+SSE_BACKLOG = 200
+classified_queue = deque(maxlen=SSE_BACKLOG)
 queue_lock = threading.Lock()
 
 all_connections = []
@@ -259,9 +265,7 @@ def record_entry(entry):
             del all_connections[:1000]
 
     with queue_lock:
-        classified_queue.append(entry)
-        if len(classified_queue) > 200:
-            del classified_queue[:-200]
+        classified_queue.append(entry)  # maxlen evicts the oldest for us
 
     return entry
 
@@ -365,16 +369,38 @@ def ingest():
 
 @app.route("/stream")
 def stream():
-    """SSE endpoint for real-time classified connections."""
+    """
+    SSE endpoint for real-time classified connections.
+
+    Seeks by entry id rather than by list position. The queue is a sliding
+    window, so a positional cursor breaks the moment the window evicts
+    anything: the surviving entries shift down, len() stops growing, and the
+    client's index parks permanently past the end. Measured before the fix:
+    the stream went silent at exactly event 200 and stayed silent, delivering
+    200 of 600 events.
+
+    A browser reconnecting sends Last-Event-ID, so it resumes where it left
+    off instead of replaying the backlog as duplicates. It must be read out
+    here — inside the generator the request context is already gone.
+    """
+    try:
+        last_id = int(request.headers.get("Last-Event-ID", 0))
+    except (TypeError, ValueError):
+        last_id = 0
+
     def generate():
-        last_idx = 0
+        cursor = last_id
         while True:
             with queue_lock:
-                new_entries = classified_queue[last_idx:]
-                last_idx = len(classified_queue)
-            for entry in new_entries:
-                yield f"data: {json.dumps(entry)}\n\n"
+                # Ids are assigned in append order, so the deque is sorted;
+                # 200 comparisons once a second is not worth a bisect.
+                fresh = [e for e in classified_queue if e.get("id", 0) > cursor]
+            if fresh:
+                cursor = fresh[-1]["id"]
+            for entry in fresh:
+                yield f"id: {entry['id']}\ndata: {json.dumps(entry)}\n\n"
             time.sleep(1.0)
+
     return Response(generate(), mimetype="text/event-stream")
 
 
