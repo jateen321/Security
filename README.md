@@ -208,6 +208,15 @@ little signal while adding 13 dimensions of noise.
 - **The largest remaining source is `service='other'`** — mDNS, FCM, ICMP and
   Apple push have no NSL-KDD equivalent. They are *in*-vocabulary, so the gate
   correctly does not apply, and they need a separate fix.
+- **The checkpoint on disk is the epoch-45 model, not the best-val-loss
+  model.** Early stopping snapshotted weights with a shallow `.copy()` of
+  `state_dict()`, which aliases the model's live tensors, so "restore best
+  weights" was a no-op and the run shipped 12 epochs past its best. The bug is
+  fixed and tested; the model has **not** been retrained, so every number below
+  and above describes the epoch-45 checkpoint. See findings 11.
+- **`S0` and `REJ` are unreachable in live capture**, which also pins the four
+  `rerror` features at 0.0 — they carry real values in training. Measured: 0 of
+  12,109 live alerts. Unfixed. See findings 12.
 - **NSL-KDD is from 1998–99.** No amount of tuning makes it represent modern
   traffic. The honest fix for deployment is a modern dataset.
 
@@ -219,7 +228,7 @@ tests/test_feature_schema.py        profile contracts, fail-closed model loading
 tests/test_unknown_service_gate.py  abstention, incl. that the check precedes scaling
 ```
 
-18 tests, `python -m unittest discover -s tests`.
+22 tests, `python -m unittest discover -s tests`.
 
 ## Project layout
 

@@ -22,6 +22,7 @@ Outputs:
 """
 
 import argparse
+import copy
 import os
 
 import numpy as np
@@ -294,7 +295,13 @@ def main(feature_profile=DEFAULT_FEATURE_PROFILE, class_balance="smote"):
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             patience_counter = 0
-            best_state = model.state_dict().copy()
+            # deepcopy, not .copy(): state_dict() returns the model's LIVE
+            # tensors, and optimizer.step() mutates them in place. A shallow
+            # dict copy therefore tracks the model instead of snapshotting it,
+            # and the "restore" below silently becomes a no-op. Measured: the
+            # published checkpoint holds epoch-45 weights, 12 epochs past the
+            # best-val-loss epoch it claims to have restored. See findings 11.
+            best_state = copy.deepcopy(model.state_dict())
         else:
             patience_counter += 1
             if patience_counter >= EARLY_STOP_PATIENCE:

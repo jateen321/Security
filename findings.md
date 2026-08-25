@@ -930,6 +930,165 @@ measures in-distribution behaviour only — it cannot speak to `http_443s`.
 
 ---
 
+## 11. "Restored best model weights" never restored anything
+
+Reported by an external reviewer of the published branch; confirmed here.
+
+`train.py` kept the best epoch aside and reloaded it before saving:
+
+```python
+best_state = model.state_dict().copy()   # snapshot the best epoch
+...
+model.load_state_dict(best_state)
+print("  Restored best model weights.")
+```
+
+`state_dict()` does not copy anything. It returns a dict whose **values are
+the model's live tensors**, and `optimizer.step()` mutates those tensors in
+place. `.copy()` on a dict is shallow: new dict, same tensors. So `best_state`
+tracked the model instead of snapshotting it, and the restore copied the
+current weights onto themselves.
+
+Measured:
+
+```
+same memory as the live parameter:            True
+'saved best' changed after a later epoch:     True
+deepcopy: 'saved best' changed after 5 epochs: False
+```
+
+**Which epoch actually shipped.** The checkpoint stores `input_dim`,
+`num_classes`, `feature_profile`, `class_balance` — nothing about epochs, so
+it cannot be read from the file. But `saved_model/ids_model.pth` and
+`results/training_history.png` share an mtime to the second
+(`2026-08-24 18:05:04`), so the plot is the published model's own curve. It is
+annotated **early stop at epoch 45**, and `EARLY_STOP_PATIENCE = 12`.
+
+> The published checkpoint holds **epoch-45** weights. The best-val-loss epoch
+> was **33**. The restore was 12 epochs off.
+
+This is structural, not bad luck: when early stopping fires, the loop breaks
+exactly `patience` epochs *after* the best one, so under this bug the best
+epoch can never be the one saved. Only a run that exhausts the epoch cap
+without early stopping is unaffected — which is the seed-7 run in §2, and not
+the published one.
+
+**What this does and does not invalidate.** 78.43% / 0.59 macro-F1 are real:
+`evaluate.py` loaded that exact file and measured that exact score. What was
+false is the *provenance* — the repo said "best model" and shipped the
+epoch-45 model. Same for the §2 seed table and all six runs of §10; each is a
+correctly measured score of a differently-selected checkpoint than claimed.
+
+**Why the effect on the number is probably small, and why that is not an
+excuse.** Reading the same plot: val loss is worse at 45 (~0.042) than at 33
+(~0.035), but val *accuracy* is marginally **higher** at 45 (~0.988 vs
+~0.9865). And val accuracy sits at ~98.8% while test accuracy is 78.43% —
+the KDDTest+ shift is so large that val-loss selection barely predicts test
+performance. Selecting the "right" epoch may change little. That is a
+prediction; it is not measured, and it does not repair the provenance claim.
+
+**Why it was invisible.** Every ordinary signal stayed green: training ran,
+early stopping triggered, the checkpoint loaded, evaluation produced a
+plausible number, and the run *printed* that it had restored the best weights.
+Nothing compares the saved tensors to the epoch they claim to come from. The
+one artifact that could have exposed it — the epoch identity — was never
+written to the checkpoint.
+
+**Rejected alternative.** Snapshot to CPU with
+`{k: v.detach().cpu().clone() for k, v in model.state_dict().items()}`. It
+fixes the aliasing and saves MPS memory, but silently changes the tensors'
+device, so `load_state_dict` later moves them back and the code has two device
+transitions to reason about for no benefit at this model size (109 -> 5, a few
+hundred KB). `copy.deepcopy` preserves device and is the obvious read.
+
+**Fixed** in this commit, with `tests/test_best_weight_restore.py` (4 tests):
+the failure mode itself is pinned, deepcopy is shown to survive later epochs,
+restore is shown to rewind the model, and the call site is guarded by source
+inspection so the shallow form cannot come back.
+
+**Not done:** the model on disk has not been retrained. Every number in this
+file still describes the epoch-45 checkpoint. Retraining will produce a
+different model, and any changed number must be re-measured, not assumed.
+
+---
+
+## 12. `S0` and `REJ` cannot be produced by the sniffer
+
+Found while checking an external reviewer's claim that `flags & 0x12` is not a
+SYN+ACK test. It is not, and the consequence is larger than the reviewer
+supposed.
+
+`0x12` is `SYN(0x02) | ACK(0x10)`. `flags & 0x12` is truthy when **either**
+bit is set, so it does not mean "SYN and ACK" — it means "SYN or ACK":
+
+```
+SYN      0x02   flags & 0x12 -> True    (flags & 0x12) == 0x12 -> False
+ACK      0x10   flags & 0x12 -> True    (flags & 0x12) == 0x12 -> False
+SYN+ACK  0x12   flags & 0x12 -> True    (flags & 0x12) == 0x12 -> True
+PSH+ACK  0x18   flags & 0x12 -> True    (flags & 0x12) == 0x12 -> False
+```
+
+The mechanism the reviewer missed: **the client's own SYN satisfies the test.**
+The packet that sets `syn_sent = True` sets `syn_ack_received = True` on the
+very next line. Replaying the state machine over real flag sequences:
+
+| sequence | should be | `syn_ack` now | `rejected` now | with `== 0x12` |
+|---|---|---|---|---|
+| `SYN` only | `S0` | True | False | `syn_ack=False` -> `S0` |
+| `SYN`, `RST` | `REJ` | True | **False** | `rejected=True` -> `REJ` |
+| `SYN`, `SYN+ACK`, `ACK` | `SF` | True | False | unchanged -> `SF` |
+| `PSH+ACK`, `ACK` (mid-session) | `SF`-ish | established | False | **`established=False`** |
+
+So `REJ` is unreachable — `self.rejected` requires `syn_sent and not
+syn_ack_received`, which one packet has already made contradictory. And `S0`
+is unreachable — it requires `not syn_ack_received`. A SYN with no reply comes
+out as **`S1`** instead.
+
+**Confirmed on real traffic.** 12,109 live alert records (`logs/`, Aug 24-25),
+all `source=sniffer`:
+
+| flag | count | share |
+|---|---|---|
+| `SF` | 11,243 | 92.8% |
+| `RSTR` | 729 | 6.0% |
+| `RSTO` | 129 | 1.1% |
+| `S2` | 6 | 0.0% |
+| `S1` | 2 | 0.0% |
+| **`S0`** | **0** | — |
+| **`REJ`** | **0** | — |
+
+The two `S1` records are the predicted S0-mislabel: SYN seen, nothing after.
+
+*Caveat:* this log holds alerts only, not all connections, so the population is
+biased. The bias runs the right way for this claim — `S0` and `REJ` are strong
+attack signatures in NSL-KDD, so genuine ones would be over-represented among
+alerts, not hidden. Zero of 12,109 is therefore meaningful, though a full
+connection dump would be stronger.
+
+**Why this matters beyond one field.** `flag` is one of the 28 live features,
+and this pins two of its values at unreachable. It also propagates:
+`is_rej_error = flag == "REJ"` (lines 275, 347) can never fire, so
+`rerror_rate`, `srv_rerror_rate`, `dst_host_rerror_rate` and
+`dst_host_srv_rerror_rate` are **identically 0.0 in live capture** while
+carrying real values in training. That is four more features silently pinned —
+the same class of defect as §1 and §7, in a field the live profile claims is
+observable.
+
+**Not a one-line fix.** The strict mask alone breaks mid-session capture (last
+row of the table): a connection first seen mid-flight would report
+`established=False` and fall through to `S0`, inventing scans out of ordinary
+traffic. The correct change is a strict SYN+ACK test *plus* an explicit,
+separately-named mid-session fallback, so "we saw a real handshake" and "we
+joined late and are assuming establishment" are distinguishable states rather
+than one conflated boolean.
+
+**Open.** Not fixed in this commit — §11 was taken first, one at a time. The
+effect on the false-positive rate is unmeasured; note that `S2`/`S3` *are*
+reachable and are counted as `serror` by NSL-KDD's convention (line 275),
+which is a plausible false-positive driver worth testing separately.
+
+---
+
 ## 8. Open issues
 
 Known, unfixed at time of writing. Resolved in commit `514ea36`: stale `input_dim=122` in `model.py`, the port-5000 docstring in `app.py`, four tracked `__pycache__/*.pyc` files, and 632 pre-fix alert records in `logs/alerts_2026-03-0{8,9}.jsonl` (500 of them U2R, almost all false positives from §7a and §7b).
@@ -940,14 +1099,20 @@ Known, unfixed at time of writing. Resolved in commit `514ea36`: stale `input_di
 | **Zero-payload flows are still classified** | `feature_extractor.py` | **High** — 39 of 52 flagged; see §7e |
 | Modern protocols (mDNS, FCM, Apple push) map to `service='other'` | `feature_extractor.py:28` | **High** — now the largest remaining source: 126 of the predicted 153 residual alerts (§7f). In-vocabulary, so the §7f gate does not apply |
 | Alert log records only attacks, and omits count/rate features | `app.py` | Medium — only **6 of 28** live features are recoverable from an alert record (`duration`, `protocol_type`, `service`, `flag`, `src_bytes`, `dst_bytes`); the 22 missing are `land`, `wrong_fragment`, `urgent` and every `count`/rate/`dst_host_*` field. Combined with 0 Normal rows, this blocks offline re-analysis. Worked around with `IDS_FEATURE_DUMP` |
+| **`S0`/`REJ` unreachable; 4 rerror features pinned at 0.0** | `feature_extractor.py:190` | **High** — §12. Needs a strict mask *plus* a named mid-session fallback |
+| Checkpoint records no epoch/seed provenance | `train.py:313` | Medium — §11 could only be diagnosed by an mtime match against a PNG |
 | `saved_model/feature_profile.json` untracked | `saved_model/` | Low — `saved_model/` is gitignored; the other artifacts predate that rule and stayed tracked. Nothing reads the JSON (`require_live_compatible()` validates `feature_columns` directly), so a clone still runs |
 
 ### Repository state
 
 All work described above is committed on branch
-`live-feature-profile-and-gateway` (9 commits, `2c31dd7..514ea36`).
-**Not merged and not pushed** — `origin/main` remains at `1c85dda`, the
-pre-gateway state containing the unservable 122-dim model.
+`live-feature-profile-and-gateway`, which is **pushed** to
+`github.com/jateen321/Security` and public. **Not merged** — `main` remains
+the default branch at the pre-gateway state containing the unservable 122-dim
+model, and no pull request has been opened.
+
+`saved_model/ids_model.pth` predates §11 and holds epoch-45 weights. Every
+number in this file describes that checkpoint.
 
 ---
 
