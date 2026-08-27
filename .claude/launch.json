@@ -2,6 +2,16 @@
   "version": "0.0.1",
   "configurations": [
     {
+      "name": "ids-gateway",
+      "runtimeExecutable": "venv/bin/python",
+      "runtimeArgs": ["gateway.py"],
+      "port": 8081,
+      "env": {
+        "PROTECTED_URL": "http://localhost:3000",
+        "DASHBOARD_URL": "http://localhost:8080"
+      }
+    },
+    {
       "name": "ids-dashboard",
       "runtimeExecutable": "venv/bin/python",
       "runtimeArgs": ["app.py"],

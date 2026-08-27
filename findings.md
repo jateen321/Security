@@ -19,6 +19,7 @@ on an assumption, the assumption is stated.
 Additional session findings:
 
 - [18. RAG gateway verification](#18-rag-gateway-verification-2026-08-27)
+- [19. DoS false positives are edge-of-burst artifacts](#19-the-dos-false-positives-are-edge-of-burst-artifacts-2026-08-27)
 
 ---
 
@@ -1677,3 +1678,87 @@ attacks. Verification covered development mode only, with a 15-second timeout.
 **Metadata bug.** The gateway displayed `localhost:3000:80`. Host/port parsing
 was corrected in source; **54 tests passed**, but the running gateway was not
 restarted and still used the old code.
+
+---
+
+## 19. The DoS false positives are edge-of-burst artifacts (2026-08-27)
+
+Section 18 left 15 DoS alerts on an ordinary page load unexplained. They are
+explained now, and the mechanism is the opposite of what it looks like.
+
+**Setup.** The dashboard was restarted with `IDS_FEATURE_DUMP` so every
+connection's complete 28-feature vector was written to disk, then the RAG app
+was loaded through the gateway. 148 connections, 2 classified DoS.
+
+**What separates them.** Averaged over the dump:
+
+| feature | DoS mean | Normal mean |
+|---|---|---|
+| `count` / `srv_count` | 3.5 | 53.1 |
+| `dst_host_count` | 29.5 | 67.1 |
+| `srv_diff_host_rate` | 0.29 | 0.06 |
+| `dst_bytes` | 105,280 | 28,727 |
+
+`count` is the number of connections to the same host in the trailing two
+seconds. **The DoS-flagged connections are the ones with almost no company.**
+
+**Sweep, holding one real DoS vector fixed and varying `count`:**
+
+```
+count      class     conf          count      class     conf
+1          DoS       0.8537        5          Normal    0.5787
+2          DoS       0.7920        10         Normal    0.9470
+3          DoS       0.6766        25         Normal    0.9982
+4          DoS       0.5415        100        Normal    1.0000
+```
+
+The boundary is between 4 and 5, and it runs backwards: a lone connection is a
+denial-of-service attack, and one hundred connections in two seconds is normal
+with 100.0% confidence. Sweeping `dst_bytes` from 0 to 800 KB over the same
+window state never changes the verdict (0.51 → 0.57, DoS throughout), so the
+byte counts that look damning in the dashboard are not what drives it.
+
+**Why the model is right about NSL-KDD and wrong here.** Measured in
+KDDTrain+, restricted to `service=http`, `flag=SF`:
+
+* Exactly one DoS attack uses HTTP at all: `back`, 859 of 859 rows.
+* `back` has `count` **median 3, mean 3.5, max 19** (n=956).
+* Normal HTTP has `count` **median 7, mean 9.5, max 90** (n=34,812).
+* The DoS share peaks at 7.3% in the `count`=3–4 bucket and is 0.0% above
+  `count`=21.
+
+`back` is a 1998 Apache denial of service — a request with a very long URL of
+repeated slashes. One request stalls a worker, so the capture shows it as *few*
+connections, not many. The model learned that faithfully. A modern page load
+then produces a 122-request burst whose first and last requests sit at
+`count`=3–4, and those land exactly on the `back` signature.
+
+**Why it was invisible.** The alerts arrive with plausible-looking evidence
+attached: 205 KB inbound, a HIGH severity chip, and a real MITRE technique
+(T1499). Every instinct says "large transfer, denial of service". The feature
+that actually decided it is not displayed anywhere in the dashboard, and
+`/api/alert/<id>` does not expose the derived features either — which is why
+the earlier guess in §18 could not be settled by inspection.
+
+**Two hypotheses were tested first and both failed**, which is worth recording
+because both are the obvious ones:
+
+* *Burst rate causes it.* 60 identical observations posted in 0.49 s: 60
+  Normal, 0 DoS, confidence rising to 0.9997. Falsified.
+* *Something in the byte profile causes it.* Replaying all 527 stored records
+  back-to-back through a fresh assembler reproduced the Normal verdicts on 502
+  and reproduced **none** of the 25 DoS — because a back-to-back replay puts
+  every connection in one window, driving `count` up and out of the DoS region.
+  The replay disagreeing on exactly the DoS rows was itself the clue.
+
+**What this does not license.** The rate is not a measured false-positive rate:
+2 in 148 here, 25 in 527 before the restart, and that earlier buffer spans two
+gateway versions that keyed the same host two different ways
+(`localhost:3000` and `localhost`), which fragments `dst_host_*` in the way
+§14 describes. Treat the mechanism as established and the rate as not yet
+measured.
+
+**Not fixed.** A `count`-based suppression would be a threshold tuned to make
+one symptom go away on one workload, and §17's rules were only accepted
+because they were calibrated against 67,343 benign rows first. Recorded, and
+left open.
