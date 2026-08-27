@@ -862,3 +862,20 @@ body {
     border: 1px solid rgba(251, 191, 36, 0.35);
     cursor: help;
 }
+
+/* A heuristic rule hit. Visually distinct from the model's class badge on
+   purpose: it is a different kind of evidence, produced by a hand-written
+   rule for a flow shape the classifier cannot see. Never merged into the
+   verdict. */
+.rule-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 2px 6px;
+    font-size: 0.68em;
+    letter-spacing: 0.03em;
+    border-radius: 3px;
+    color: #c084fc;
+    background: rgba(192, 132, 252, 0.12);
+    border: 1px dashed rgba(192, 132, 252, 0.5);
+    cursor: help;
+}

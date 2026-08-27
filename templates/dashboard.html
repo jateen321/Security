@@ -260,6 +260,9 @@
                 <td>
                     <span class="class-badge" style="background:${classColors[d.predicted_class]}">${d.predicted_class}</span>
                     ${d.is_attack ? `<button class="mitre-btn" onclick="showMitre('${d.predicted_class}')">ATT&CK</button>` : ''}
+                    ${(d.heuristic_flags || []).map(h =>
+                        `<span class="rule-badge" title="${h.label}: ${h.detail} — a hand-written rule, not a model verdict. The model is measurably blind to this shape.">RULE: ${h.rule}</span>`
+                     ).join('')}
                 </td>
                 <td class="mono">${(d.confidence * 100).toFixed(1)}%</td>
             `;

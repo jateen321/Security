@@ -33,6 +33,7 @@ from flask import Flask, render_template, Response, jsonify, request
 
 from model import build_model
 from feature_extractor import LiveFeatureExtractor
+import heuristics
 from feature_schema import OBSERVED_FEATURES, require_live_compatible
 from observation import (
     FeatureAssembler, ObservationError, apply_service_policy, parse_observation,
@@ -128,6 +129,7 @@ stats = {
     "attacks_detected": 0,
     "class_counts": defaultdict(int),
     "severity_counts": defaultdict(int),
+    "heuristic_hits": 0,
     "recent_alerts": [],
     "start_time": None,
     "connections_per_minute": [],
@@ -265,6 +267,8 @@ def record_entry(entry):
         entry.setdefault("datetime", datetime.now().isoformat())
         stats["class_counts"][entry["predicted_class"]] += 1
         stats["severity_counts"][severity_level] += 1
+        if entry.get("heuristic_flags"):
+            stats["heuristic_hits"] += 1
         stats["top_sources"][entry["src_ip"]] += 1
         stats["top_destinations"][entry["dst_ip"]] += 1
 
@@ -355,6 +359,12 @@ def build_entry(features, meta, predicted_class, confidence, all_proba, source):
         # dashboard shows it so an `http` verdict on a TLS flow is never
         # mistaken for one the model earned on its own vocabulary.
         "service_relabelled_from": meta.get("service_relabelled_from"),
+        # Rule hits for flow shapes the model is measurably blind to
+        # (findings.md section 17). Deliberately a separate field: a hand-written
+        # rule and a classifier output are different kinds of evidence, and
+        # merging them would make both unreadable. predicted_class and
+        # is_attack are untouched by this.
+        "heuristic_flags": meta.get("heuristic_flags") or [],
     }
 
 
@@ -364,6 +374,7 @@ def classify_and_record(features, meta, source):
         features, MODEL["nn"], MODEL["scaler"], MODEL["le"], MODEL["cols"]
     )
     _dump_features(features, meta, predicted_class, confidence)
+    meta["heuristic_flags"] = heuristics.evaluate(features)
     entry = build_entry(features, meta, predicted_class, confidence, all_proba, source)
     return record_entry(entry)
 
@@ -495,6 +506,7 @@ def api_stats():
             "attacks_detected": stats["attacks_detected"],
             "class_counts": dict(stats["class_counts"]),
             "severity_counts": dict(stats["severity_counts"]),
+            "heuristic_hits": stats["heuristic_hits"],
             "alert_rate": round(
                 stats["attacks_detected"] / max(stats["total_connections"], 1) * 100, 1
             ),

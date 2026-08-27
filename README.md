@@ -235,6 +235,13 @@ little signal while adding 13 dimensions of noise.
 - **`S0` and `REJ` are unreachable in live capture**, which also pins the four
   `rerror` features at 0.0 — they carry real values in training. Measured: 0 of
   12,109 live alerts. Unfixed. See findings 12.
+- **A rule layer covers two shapes the model structurally cannot see**
+  (`heuristics.py`): bulk outbound transfer and low-and-slow sessions. It never
+  merges into the model's verdict. On `KDDTest+` the model finds 69.3% of
+  attacks that the rules miss, the rules find 3.5% the model misses, and their
+  overlap is **0.2%** — complementary, not redundant. Rules are ~100x more
+  precise (0.04% vs 4.82% FP) and find ~20x fewer attacks. **27.0% of attacks
+  are caught by neither**, which is this system's honest ceiling. See findings 17.
 - **Classifying is not detecting.** With the relabel on, benign HTTPS scores
   80/80 `Normal` and a zero-payload burst on 443 is caught as `DoS` at 100%,
   but a 900 KB upload with no response and a 900-second 20-byte beacon both
@@ -250,11 +257,12 @@ tests/test_feature_extractor.py     direction rules, byte attribution, handshake
 tests/test_feature_schema.py        profile contracts, fail-closed model loading
 tests/test_unknown_service_gate.py  abstention, incl. that the check precedes scaling
 tests/test_observation.py           intake contract, one shared window vs fragmented
+tests/test_heuristics.py            rule layer: fires, discriminates, ignores the model
 tests/test_best_weight_restore.py   early-stopping snapshot independence
 tests/test_sse_stream.py            live-feed cursor survives queue eviction
 ```
 
-40 tests, `python -m unittest discover -s tests`.
+53 tests, `python -m unittest discover -s tests`.
 
 ## Project layout
 
@@ -268,6 +276,7 @@ feature_extractor.py    live packet capture → NSL-KDD feature vectors
 app.py                  Flask dashboard, classification worker, abstention gate
 gateway.py              inline reverse-proxy sensor (no model — reports only)
 observation.py          intake validation + collector-side feature derivation
+heuristics.py           rule layer for the model's measured blind spots
 findings.md             measured findings, failed hypotheses, open issues
 ```
 

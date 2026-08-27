@@ -1418,6 +1418,117 @@ about vocabulary coverage and base rate, not about feature quality.
 
 ---
 
+## 17. The model's blind spots, and what a rule layer is actually worth
+
+### The blind spots are structural, not tuning
+
+Probing the live model over two flow shapes, everything else held at a benign
+HTTPS baseline:
+
+```
+SWEEP 1 — outbound volume (dst_bytes=0, duration=1)
+   src_bytes         1,000  -> Normal   98.9%
+   src_bytes        10,000  -> Normal   98.9%
+   src_bytes       100,000  -> Normal   98.8%
+   src_bytes     1,000,000  -> Normal   98.4%
+   src_bytes    10,000,000  -> Normal   99.2%
+   src_bytes   100,000,000  -> Normal   64.1%
+   src_bytes 1,000,000,000  -> Probe   100.0%
+
+SWEEP 2 — duration (20 B each way)
+   duration        1s  -> Normal  98.9%
+   duration      900s  -> Normal  99.3%
+   duration    3,600s  -> Normal  99.9%
+   duration   42,908s  -> Normal 100.0%
+```
+
+Sweep 1: flat from 1 KB to 10 MB. The model only reacts at 100 MB, and at 1 GB
+it says `Probe` — it is not recognising exfiltration, it has left the training
+distribution.
+
+Sweep 2 is the striking one: **confidence in `Normal` rises monotonically with
+duration**, reaching 100.0% at 42,908 s (11.9 hours). The longer a beacon
+runs, the surer the model is that nothing is wrong.
+
+**The model is not malfunctioning.** It is reporting what it was taught:
+
+| shape in `KDDTrain+` | share labelled normal |
+|---|---|
+| `duration` > 900 s | **60.9%** |
+| `duration` > 3,600 s | **49.1%** |
+| `src_bytes` > 1 MB | **78.0%** |
+
+A multi-megabyte upload genuinely is benign in that corpus 78% of the time. No
+threshold on the model's output can contradict a labelled fact, and neither
+class rebalancing (§9) nor a dataset swap (§16) reaches it. Only a detector
+that never consults the model can.
+
+### Thresholds chosen by measurement
+
+Swept against the 67,343 benign rows of `KDDTrain+`, reading off where the
+false-positive count collapses:
+
+| rule | threshold | benign rows flagged |
+|---|---|---|
+| bulk outbound | 1 MB | 232 (0.34%) |
+| bulk outbound | **5 MB** | **9 (0.013%)** |
+| low-and-slow | 512 B cap | ~1,340 (2.0%) — unusable |
+| low-and-slow | **128 B cap**, 900 s | **16 (0.024%)** |
+
+*Caveat:* NSL-KDD is 1998-scale traffic. 5 MB was extraordinary then and is
+unremarkable now, so the real false-positive rate on modern traffic is
+certainly higher. These are starting points to recalibrate against a benign
+capture of the monitored network, which this project does not have — its alert
+log records only attacks (§8).
+
+### So is the model redundant?
+
+The question is whether rules could just replace it. Measured on `KDDTest+`
+(22,544 rows, 12,833 attacks), running both independently:
+
+| attacks caught by | count | share |
+|---|---|---|
+| **model only** | **8,896** | **69.3%** |
+| rules only | 449 | 3.5% |
+| both | 23 | 0.2% |
+| neither | 3,465 | 27.0% |
+
+| false positives on 9,711 benign rows | count | rate |
+|---|---|---|
+| model | 468 | 4.82% |
+| rules | 4 | **0.04%** |
+
+Three things follow, and none of them is "the rules won".
+
+1. **The model does the work.** 69.3% of attacks are found by the model and by
+   nothing else; rules alone find 3.5%. If rules could substitute, those
+   numbers would be reversed.
+2. **They are complementary, not redundant.** The overlap is 23 attacks —
+   **0.2%**. They are almost disjoint, which is the whole argument for running
+   both. The 449 attacks only the rules catch are the model's structural blind
+   spot, priced exactly.
+3. **They trade precision against coverage.** The rules are ~100x more precise
+   (0.04% vs 4.82% FP) and find ~20x fewer attacks. Neither number is better
+   on its own; they are different instruments.
+
+The uncomfortable part, stated plainly: **27.0% of attacks are caught by
+neither.** That is the honest ceiling of this system on this corpus, and no
+arrangement of the two layers moves it.
+
+### Why the layers are kept apart
+
+A rule hit is reported in `heuristic_flags`, never merged into
+`predicted_class` or `is_attack`. A hand-written rule and a classifier output
+are different kinds of evidence — one is a hypothesis someone wrote down, the
+other is a pattern induced from 125,973 examples. Averaging them would make
+both unreadable, and would hide which one fired.
+
+Covered by `tests/test_heuristics.py` (13 tests), including that a large upload
+with a large reply is a file sync and must stay silent, and that the module
+never imports the classifier it exists to compensate for.
+
+---
+
 ## 8. Open issues
 
 Known, unfixed at time of writing. Resolved in commit `514ea36`: stale `input_dim=122` in `model.py`, the port-5000 docstring in `app.py`, four tracked `__pycache__/*.pyc` files, and 632 pre-fix alert records in `logs/alerts_2026-03-0{8,9}.jsonl` (500 of them U2R, almost all false positives from §7a and §7b).
@@ -1425,6 +1536,7 @@ Known, unfixed at time of writing. Resolved in commit `514ea36`: stale `input_di
 | Issue | Location | Severity |
 |---|---|---|
 | ~~`http_443s` matches no model vocabulary~~ | `app.py` | **Fixed** — abstention gate, §7f. Was 89.9% of all alerts |
+| Rule thresholds calibrated on 1998-scale traffic | `heuristics.py` | Medium — §17; needs recalibration against a modern benign capture |
 | Training base rate (46.5%) vs deployment (~0%) drives false positives | `train.py` / decision rule | **High** — §16; threshold calibration is the untested next step |
 | **Zero-payload flows are still classified** | `feature_extractor.py` | **High** — 39 of 52 flagged; see §7e |
 | Modern protocols (mDNS, FCM, Apple push) map to `service='other'` | `feature_extractor.py:28` | **High** — now the largest remaining source: 126 of the predicted 153 residual alerts (§7f). In-vocabulary, so the §7f gate does not apply |
