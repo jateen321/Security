@@ -118,9 +118,17 @@ addressed by a URL, the IDS must sit *inline*.
 ```
 client ─▶ GATEWAY (gateway.py, :8081) ─▶ PROTECTED APP (target URL)
               │
-              ▼  POST /ingest
-         DASHBOARD CONSOLE (app.py, :8080)
+              ▼  POST /ingest  — observations, not verdicts
+         DASHBOARD (app.py, :8080) — owns the model, classifies,
+                                     derives the 19 windowed features
 ```
+
+The sensor sends only the 9 per-connection facts it actually observed. The
+other 19 live features are properties of the *stream*, so the dashboard — the
+only component that sees every sensor — derives them from one shared window.
+Private per-sensor windows fragment the counts and invert the rates
+(findings 14). It also means no verdict travels on the wire, so a sensor
+cannot manufacture an alert.
 
 ```bash
 SNIFFER_ENABLED=0 python app.py                              # console only
@@ -226,9 +234,12 @@ little signal while adding 13 dimensions of noise.
 tests/test_feature_extractor.py     direction rules, byte attribution, handshakes
 tests/test_feature_schema.py        profile contracts, fail-closed model loading
 tests/test_unknown_service_gate.py  abstention, incl. that the check precedes scaling
+tests/test_observation.py           intake contract, one shared window vs fragmented
+tests/test_best_weight_restore.py   early-stopping snapshot independence
+tests/test_sse_stream.py            live-feed cursor survives queue eviction
 ```
 
-28 tests, `python -m unittest discover -s tests`.
+40 tests, `python -m unittest discover -s tests`.
 
 ## Project layout
 
@@ -240,7 +251,8 @@ train.py                training, class-balance strategies, early stopping
 evaluate.py             metrics, ROC/PR curves, confusion matrix
 feature_extractor.py    live packet capture → NSL-KDD feature vectors
 app.py                  Flask dashboard, classification worker, abstention gate
-gateway.py              inline reverse-proxy sensor
+gateway.py              inline reverse-proxy sensor (no model — reports only)
+observation.py          intake validation + collector-side feature derivation
 findings.md             measured findings, failed hypotheses, open issues
 ```
 
