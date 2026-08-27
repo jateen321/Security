@@ -17,6 +17,7 @@ Then open http://localhost:8080 in your browser.
 """
 
 import os
+import hmac
 import json
 import time
 import pickle
@@ -47,6 +48,38 @@ LOGS_DIR = os.path.join(BASE_DIR, "logs")
 # Used to compare preprocessing choices offline against identical real traffic
 # (see findings.md 7b). Off unless set.
 FEATURE_DUMP = os.environ.get("IDS_FEATURE_DUMP", "")
+
+# ── Who may post observations ────────────────────────────────────────
+#
+# /ingest is the dashboard's data path: whatever reaches it becomes rows,
+# counts, and the windowed features every later classification is derived
+# from. It cannot be retargeted the way the gateway could (findings 20), so
+# this is injection rather than proxying — but the process binds 0.0.0.0, so
+# on a public address anyone can push observations into the window.
+#
+# The gateway's admin endpoint could default closed at no cost. This cannot:
+# it is the primary path, and refusing everything by default would break a
+# working local setup on the next restart. So the default is narrower rather
+# than shut — loopback only, which is exactly the local gateway — and a shared
+# secret is what opens it to sensors on other hosts.
+INGEST_TOKEN = os.environ.get("IDS_INGEST_TOKEN", "")
+_LOOPBACK = frozenset(("127.0.0.1", "::1", "localhost"))
+
+
+def _ingest_allowed(req):
+    """(allowed, reason). Reason is for the 403 body, not for logs."""
+    if INGEST_TOKEN:
+        presented = req.headers.get("X-IDS-Ingest-Token", "")
+        if hmac.compare_digest(presented, INGEST_TOKEN):
+            return True, ""
+        return False, "invalid or missing X-IDS-Ingest-Token"
+
+    # No token configured. request.remote_addr only — never X-Forwarded-For,
+    # which the client controls and can therefore claim to be loopback.
+    if (req.remote_addr or "") in _LOOPBACK:
+        return True, ""
+    return False, ("remote observations require IDS_INGEST_TOKEN; "
+                   "without it only loopback senders are accepted")
 
 app = Flask(__name__)
 
@@ -429,6 +462,12 @@ def ingest():
     Moving the model here removes both. There is no verdict field to trust,
     and there is one window for every sender.
     """
+    allowed, reason = _ingest_allowed(request)
+    if not allowed:
+        # Refused before parsing: an unauthorised sender should not be able to
+        # probe the observation contract through error messages either.
+        return jsonify({"error": reason}), 403
+
     payload = request.get_json(silent=True)
     try:
         observed, meta = parse_observation(payload)
@@ -603,6 +642,14 @@ def main():
     print(f"\n  Dashboard: http://localhost:{port}")
     print(f"  Export:    http://localhost:{port}/api/export")
     print(f"  Ingest:    http://localhost:{port}/ingest  (POST observations, from sensors)")
+
+    # The process binds 0.0.0.0, so say who may post rather than leaving the
+    # operator to infer it from the absence of a warning.
+    if INGEST_TOKEN:
+        print("  Ingest auth: token required (IDS_INGEST_TOKEN)")
+    else:
+        print("  Ingest auth: loopback senders only — set IDS_INGEST_TOKEN to "
+              "accept sensors on other hosts")
     print("  Press Ctrl+C to stop.\n")
     app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
 

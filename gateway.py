@@ -52,6 +52,11 @@ DASHBOARD_URL = os.environ.get("DASHBOARD_URL", "http://localhost:8080").rstrip(
 GATEWAY_PORT = int(os.environ.get("GATEWAY_PORT", "8081"))
 FORWARD_TIMEOUT = float(os.environ.get("FORWARD_TIMEOUT", "15"))
 
+# Presented to the dashboard's /ingest. Separate secret from the config token
+# below: they guard different things (who may post observations vs who may
+# retarget the proxy), and one leaking should not surrender the other.
+INGEST_TOKEN = os.environ.get("IDS_INGEST_TOKEN", "")
+
 # ── Access control for the runtime target ────────────────────────────
 #
 # The target is the only thing deciding where proxied traffic goes, and
@@ -192,8 +197,10 @@ def _post_observation(observed, meta):
         "sensor": meta["sensor"],
         "observed": observed,
     }
+    headers = {"X-IDS-Ingest-Token": INGEST_TOKEN} if INGEST_TOKEN else {}
     try:
-        resp = requests.post(f"{DASHBOARD_URL}/ingest", json=payload, timeout=2)
+        resp = requests.post(f"{DASHBOARD_URL}/ingest", json=payload,
+                             headers=headers, timeout=2)
         return resp.json() if resp.ok else None
     except (requests.RequestException, ValueError):
         return None  # dashboard offline — never break the proxied request

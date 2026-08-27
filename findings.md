@@ -20,7 +20,7 @@ Additional session findings:
 
 - [18. RAG gateway verification](#18-rag-gateway-verification-2026-08-27)
 - [19. DoS false positives are edge-of-burst artifacts](#19-the-dos-false-positives-are-edge-of-burst-artifacts-2026-08-27)
-- [20. The gateway was an open proxy](#20-the-gateway-was-an-open-proxy-the-moment-it-had-a-public-ip-2026-08-27)
+- [20. What a public IP would have opened](#20-what-a-public-ip-would-have-opened-the-proxy-target-and-ingest-2026-08-27)
 
 ---
 
@@ -1766,7 +1766,7 @@ left open.
 
 ---
 
-## 20. The gateway was an open proxy the moment it had a public IP (2026-08-27)
+## 20. What a public IP would have opened: the proxy target, and `/ingest` (2026-08-27)
 
 Found while planning a GCP deployment, not by a scanner. The gateway binds
 `0.0.0.0` and `POST /__ids/config` set the proxy target with no credentials.
@@ -1829,9 +1829,45 @@ already inside the network.
 Proxying is unaffected: `/api/health` still returns the upstream body.
 13 tests in `tests/test_gateway_auth.py`; 75 in the suite.
 
+### The second endpoint: `/ingest`
+
+Recorded here as open when the gateway was fixed, and closed the same day.
+
+`/ingest` cannot be *retargeted*, so it is injection rather than proxying —
+but whatever reaches it becomes rows, counts, and the windowed features every
+later classification derives from. The dashboard binds `0.0.0.0`, so on a
+public address anyone could push observations into the shared window that
+§14 exists to keep single-owned. Forging a verdict is already impossible
+(there is no verdict field on the wire), but forging *traffic* was not.
+
+**The default had to be different from the gateway's.** Retargeting is an
+administrative action, so defaulting it closed cost nothing. `/ingest` is the
+primary data path: default it closed and a working local setup breaks on the
+next restart. So the default is narrower rather than shut — **loopback only**,
+which is exactly the local gateway — and `IDS_INGEST_TOKEN` is what opens it
+to sensors on other hosts. Once a token is set it is the only rule; being on
+loopback is not a second key.
+
+`request.remote_addr` only, never `X-Forwarded-For` or `X-Real-IP`: the client
+writes those headers, so consulting them would let any sender claim to be
+loopback. Refusal happens before the payload is parsed, so an unauthorised
+sender cannot probe the observation contract through validation errors either.
+
+**Verified against the running dashboard:**
+
+| request | result |
+|---|---|
+| `POST /ingest` from `127.0.0.1`, no token configured | 200 |
+| same request to `192.168.0.113:8080` (off-host) | **403** |
+| gateway page load through `:8081` | records 1 → 3, unaffected |
+
+7 tests in `tests/test_ingest_auth.py`; 101 in the suite.
+
 **What this does not fix.** The allowlist compares origins, so it does not
 defend against DNS rebinding — an allowed hostname that later resolves to a
 link-local address would still be reached. Blocking that needs resolution-time
-IP checks, which is not implemented. The dashboard's own `/ingest` is still
-unauthenticated, and it binds `0.0.0.0` too; anything that can reach it can
-inject observations. Both are open.
+IP checks, which is not implemented, and it is the one item from this pass
+still open. The loopback default is also only as good as the network: anything
+able to spoof a loopback source address, or any other process on the same
+host, is trusted. Setting `IDS_INGEST_TOKEN` removes that assumption, and any
+deployment with a public address should set it.
