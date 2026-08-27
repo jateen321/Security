@@ -17,6 +17,7 @@ import sys
 
 BASE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 MARKER = os.path.join(BASE, ".claude", ".analysis-pending")
+SNAPSHOT = os.path.join(BASE, ".claude", ".findings-snapshot")
 FINDINGS = os.path.join(BASE, "findings.md")
 
 _BOILERPLATE = ("cd ", "export ", "echo ", "set ", "source ", "mkdir ", "ls ")
@@ -82,6 +83,19 @@ def main():
             stamp = os.path.getmtime(FINDINGS) if os.path.exists(FINDINGS) else 0.0
             with open(MARKER, "w", encoding="utf-8") as fh:
                 fh.write(f"#findings_mtime {stamp!r}\n")
+
+            # Also snapshot the content. An mtime says findings.md changed; it
+            # cannot say whether an existing section was corrected or a new one
+            # was appended, and appending is what quietly happens instead of
+            # editing. git diff cannot answer it either, because this project
+            # commits during a turn, so by Stop time the diff is empty.
+            try:
+                with open(FINDINGS, encoding="utf-8") as src:
+                    content = src.read()
+            except OSError:
+                content = ""
+            with open(SNAPSHOT, "w", encoding="utf-8") as fh:
+                fh.write(content)
 
         with open(MARKER, "a", encoding="utf-8") as fh:
             fh.write(_summarise(command) + "\n")

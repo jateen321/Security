@@ -266,9 +266,10 @@ tests/test_best_weight_restore.py   early-stopping snapshot independence
 tests/test_sse_stream.py            live-feed cursor survives queue eviction
 tests/test_gateway.py               proxy forwards the upstream body byte-for-byte
 tests/test_gateway_auth.py          the runtime target is not anonymously changeable
+tests/test_findings_hook.py         the findings.md hooks fire, and stay quiet, correctly
 ```
 
-75 tests, `python -m unittest discover -s tests`.
+89 tests, `python -m unittest discover -s tests`.
 
 ## Project layout
 

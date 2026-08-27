@@ -15,16 +15,55 @@ import json
 import os
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from findings_sections import parse_sections, similar_sections  # noqa: E402
+
 BASE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 MARKER = os.path.join(BASE, ".claude", ".analysis-pending")
+SNAPSHOT = os.path.join(BASE, ".claude", ".findings-snapshot")
 FINDINGS = os.path.join(BASE, "findings.md")
+
+# Share of a new section's rarity-weighted vocabulary that must already appear
+# in one existing section before the append is worth questioning.
+#
+# Measured against this file rather than picked. Scoring all 20 sections
+# against each other, the top-match scores cluster at 0.22-0.44 and then jump
+# to 0.50 for section 19 against section 7 — the one pairing that genuinely
+# restates ground already covered. The threshold sits in that gap, so it fires
+# on 1 of 20 rather than 6 of 20 (which is what 0.40 gave). A reminder that
+# fires on a third of turns is a reminder nobody reads.
+SIMILARITY = float(os.environ.get("IDS_FINDINGS_SIMILARITY", "0.48"))
 
 
 def clear_marker():
+    for path in (MARKER, SNAPSHOT):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _read(path):
     try:
-        os.remove(MARKER)
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
     except OSError:
-        pass
+        return ""
+
+
+def _append_only_sections():
+    """
+    (new_section_numbers, an_existing_section_was_edited).
+
+    Compares the snapshot taken at the turn's first diagnostic against the file
+    now. Editing an existing section is the outcome we want and is never
+    questioned; appending is the one worth a second look.
+    """
+    before = {n: b for n, _, b in parse_sections(_read(SNAPSHOT))}
+    after = {n: b for n, _, b in parse_sections(_read(FINDINGS))}
+    new = {n for n in after if n not in before}
+    edited = any(before[n] != after[n] for n in after if n in before)
+    return new, edited
 
 
 def main():
@@ -63,8 +102,42 @@ def main():
 
     current = os.path.getmtime(FINDINGS) if os.path.exists(FINDINGS) else 0.0
     if stamped is not None and current != stamped:
+        # findings.md was written this turn. Ask a different question: was an
+        # existing section corrected, or was a new one appended next to one
+        # that already covers the same ground?
+        new_sections, edited = _append_only_sections()
+        if edited or not new_sections:
+            clear_marker()
+            return 0
+
+        hits = similar_sections(_read(FINDINGS), new_sections, SIMILARITY)
+        if not hits:
+            clear_marker()
+            return 0
+
+        listed = "\n".join(
+            f"    - section {num} ({score:.2f} overlap): {title}"
+            for score, num, title in hits[:3]
+        )
+        added = ", ".join(sorted(new_sections, key=lambda n: int(n)))
         clear_marker()
-        return 0
+        sys.stderr.write(
+            f"""findings.md gained section(s) {added} this turn, and existing
+section(s) already cover similar ground:
+
+{listed}
+
+findings.md is append-only in practice, and it should not be. Before ending
+the turn, check whether the new material belongs *inside* one of those
+sections — especially if it refines, qualifies, or contradicts what that
+section already claims. A correction folded into the section it corrects is
+worth more than a new section a reader has to reconcile against the old one.
+
+If the new section really is a separate finding, keep it, add a cross-
+reference from the related section, and say in one line why it stands alone.
+"""
+        )
+        return 2
 
     commands = lines
 
