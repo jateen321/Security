@@ -21,6 +21,7 @@ Additional session findings:
 - [18. RAG gateway verification](#18-rag-gateway-verification-2026-08-27)
 - [19. DoS false positives are edge-of-burst artifacts](#19-the-dos-false-positives-are-edge-of-burst-artifacts-2026-08-27)
 - [20. What a public IP would have opened](#20-what-a-public-ip-would-have-opened-the-proxy-target-and-ingest-2026-08-27)
+- [21. Behaviour under active attack](#21-behaviour-under-active-attack-what-the-sensor-sees-and-what-it-cannot-2026-08-28)
 
 ---
 
@@ -1489,6 +1490,9 @@ log records only attacks (§8).
 
 ### So is the model redundant?
 
+The bulk-outbound rule was later exercised end to end under a real 9 MB upload
+in §21: the model said Normal at 0.995 and only the rule caught it.
+
 The question is whether rules could just replace it. Measured on `KDDTest+`
 (22,544 rows, 12,833 attacks), running both independently:
 
@@ -1650,6 +1654,9 @@ regression tests (40 tests). §7b's gate suppresses genuine HTTPS attacks by an
 unmeasured amount. §12 and the `service='other'` problem are open. The 33.6%
 figure predates the gate; the post-gate rate of 153 alerts (3.4%) is
 **predicted, not measured** — confirming it needs a sensor restart.
+
+This inversion was later confirmed under a real `ab` flood: see §21, where
+the DoS-flagged connections had mean `count` 3.97 against Normal's 23.0.
 
 ---
 
@@ -1871,3 +1878,111 @@ still open. The loopback default is also only as good as the network: anything
 able to spoof a loopback source address, or any other process on the same
 host, is trusted. Setting `IDS_INGEST_TOKEN` removes that assumption, and any
 deployment with a public address should set it.
+
+---
+
+## 21. Behaviour under active attack: what the sensor sees, and what it cannot (2026-08-28)
+
+Five attack classes were run against the live gateway on `:8081` (forwarding
+to the RAG app), with the full 28-feature vector dumped per connection. This
+validates §17 and §19 against real tools rather than swept inputs, and adds
+three findings about what this sensor is structurally blind to. After all of
+it the dashboard read **THREAT LEVEL: NOMINAL** — 38 alerts in 532 connections.
+
+| # | attack | tool | verdict | what actually happened |
+|---|---|---|---|---|
+| 1 | HTTP flood, 500 req @ c=50 | `ab` | 34 DoS / 489 Normal | edges flagged, core passed |
+| 2 | `back`-style long URL ×3 | `curl` | 1 DoS / 2 Normal | count-driven, not URL-driven |
+| 3 | 9 MB upload | `urllib` | Normal 0.995 + **rule** | model blind, rule caught it |
+| 4 | SQLi/XSS/log4shell in URL | `curl` | 3 DoS / 2 Normal | payload invisible; label is noise |
+| 5 | port scan, 40 ports | sockets | **nothing recorded** | never reached the HTTP path |
+
+**1 — Volumetric DoS is classified backwards, at scale.** The flood produced
+523 records; the DoS ones had mean `count` **3.97** against the Normal ones'
+**23.0**. The IDS flagged the quiet first-and-last edges of the flood — which
+match the `back` signature — and called the 490-request middle of a
+denial-of-service attack Normal. §19 measured this on one page load; a real
+flood confirms it. The classifier's "DoS" detections during a flood are the
+connections least characteristic of the flood.
+
+**1b — The proxy itself degrades under the flood.** 500 requests at
+concurrency 50 left the gateway unresponsive to a health check for ~57 seconds
+while it drained. The single Python reverse proxy in front of a dev server is
+the capacity limit, and a modest flood is an effective DoS against the *sensor*
+regardless of what the model concludes. Not a model finding; a deployment one.
+
+**3 — The model is blind to bulk exfil; the rule layer is not.** A 9 MB upload
+classified `Normal` at **0.995** confidence — `src_bytes=9,000,174`,
+`dst_bytes=0`. The model has no threshold that contradicts this (§17). The
+`bulk_outbound` rule fired: *"9,000,174 B out vs 0 B in (>5,000,000 B and
+>20:1)"*. This is the §17 design working end to end under a real transfer: the
+classifier and the rule layer are complementary, and here only the rule saw it.
+
+**4 — Payload attacks are invisible, and any label on them is coincidental.**
+The SQLi, XSS, path-traversal and log4shell payloads all produced
+`src_bytes=59` — identical to a benign request — because this sensor observes
+flow shape, never URL or body content. Three of the five were labelled `DoS`,
+but at `count=3` with the exact confidence (0.689) that benign count=3 traffic
+gets: the label is the §19 artifact, not detection. A WAF's core job — seeing
+malicious content — is outside this sensor's inputs by construction. It would
+classify `' OR 1=1--` and `q=hello` identically.
+
+**5 — A port scan is not seen at all.** A connect scan across 40 ports found 6
+open services (3000, 5000, 7000, 8000, 8080, 8081) and added **zero** records.
+The gateway only observes HTTP requests it proxies; a TCP scan of other ports
+never becomes a proxied request, so it never reaches the sensor. This is the
+sharpest limit of the whole design: NSL-KDD has an entire `Probe` class, the
+model can output `Probe`, and the most classic probe — an nmap-style scan — is
+structurally undetectable through an HTTP reverse proxy. A packet sniffer
+(`SNIFFER_ENABLED=1`, root) would see it; the gateway path cannot.
+
+### Second wave: five more attack types
+
+| # | attack | verdict | finding |
+|---|---|---|---|
+| 6 | path brute-force, 25 paths | 3 DoS / 24 Normal | visible but **not detected** |
+| 7 | method fuzzing (PUT/DELETE/TRACE) | 2 DoS / 2 Normal | method invisible (flag always SF) |
+| 8 | HEAD flood, 15 req | 3 DoS / 12 Normal | count artifact again |
+| 9 | non-HTTP garbage to `:8081` | no crash, 200 after | robust, but proxies anything |
+| 10 | slowloris, 8 slow conns | **nothing recorded** | invisible **and** a sensor DoS |
+
+**6 — HTTP recon is visible but not detected, which sharpens §5.** A
+gobuster-style scan of 25 attacker paths (`.env`, `.git`, `.aws/credentials`,
+`actuator/env`, `phpmyadmin`) produced 27 records — so unlike the port scan
+(§21 attack 5) this recon *does* reach the sensor. But 24 of 27 were `Normal`
+and the 3 `DoS` were the usual low-`count` artifact. The model has a `Probe`
+class and still did not fire it: path enumeration and port scanning are both
+probes, one is invisible and the other is visible-but-unrecognised. Neither is
+caught.
+
+**7, 8 — Method and flag carry no signal, as designed.** `TRACE`, `DELETE`,
+`PUT` and `HEAD` classified exactly like `GET`, because the gateway sets
+`flag="SF"` unconditionally (§12) and never observes the method. Confirmed, not
+a regression.
+
+**9 — The proxy is robust but indiscriminate.** Raw non-HTTP bytes to `:8081`
+did not crash it — it stayed `200` — but it forwarded the garbage upstream as a
+path rather than rejecting it. No safety issue here; worth knowing the proxy
+will relay anything shaped vaguely like a request.
+
+**10 — Slowloris is invisible and is simultaneously a DoS on the sensor.** Eight
+connections that dripped headers and never completed produced **zero** records:
+the gateway observes a connection only after the upstream request finishes, and
+an incomplete request never forwards, so nothing is ever seen. Meanwhile those
+connections occupy gateway threads — the same exhaustion that made a 500-request
+flood stall the proxy for ~57s (§21 attack 1b). The one attack that most
+directly threatens an inline proxy is the one it cannot record at all.
+
+### What this establishes
+
+The sensor detects one thing well and by rule, not by model: **bulk outbound
+volume**. Everything the model claims to detect during these attacks is either
+inverted (volumetric DoS) or coincidental to `count` (injection). Two entire
+attack categories — content-based (injection) and non-HTTP (scanning) — are
+outside its inputs and cannot be detected at any threshold. "THREAT LEVEL:
+NOMINAL" during a live flood is an honest reflection of that, not a bug.
+
+This is not a repair; it is a boundary. The resume-honest statement is that the
+project is an HTTP *flow-shape* classifier with a rule layer for exfil, not a
+WAF and not a network IDS, and it demonstrates — with measurements — exactly
+where a flow-only model stops being able to help.
