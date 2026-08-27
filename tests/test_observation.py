@@ -10,6 +10,9 @@ ones. See findings.md section 14.
 """
 
 import unittest
+from types import SimpleNamespace
+
+import gateway
 
 from feature_schema import DERIVED_FEATURES, LIVE_FEATURES, OBSERVED_FEATURES
 from observation import FeatureAssembler, ObservationError, parse_observation
@@ -72,6 +75,27 @@ class ParseObservationTests(unittest.TestCase):
         for bad in (None, [], "observation", 7):
             with self.assertRaises(ObservationError):
                 parse_observation(bad)
+
+
+class GatewayObservationTests(unittest.TestCase):
+    def test_target_hostname_and_port_are_reported_separately(self):
+        cases = [
+            ("http://localhost:3000/api/health", "localhost", 3000, "http"),
+            ("https://app.test:8443/", "app.test", 8443, "http_443s"),
+            ("http://app.test/", "app.test", 80, "http"),
+            ("https://app.test/", "app.test", 443, "http_443s"),
+            ("http://[::1]:8000/", "::1", 8000, "http"),
+        ]
+        response = SimpleNamespace(content=b"ok", status_code=200)
+        for target, host, port, service in cases:
+            with self.subTest(target=target):
+                with gateway.app.test_request_context("/api/health"):
+                    observed, meta = gateway._build_observation(
+                        target, gateway.request, response, 0.1, True
+                    )
+                self.assertEqual((meta["dst_ip"], meta["dst_port"]), (host, port))
+                self.assertEqual(observed["service"], service)
+                self.assertEqual(observed["dst_bytes"], 2)
 
 
 class FeatureAssemblerTests(unittest.TestCase):

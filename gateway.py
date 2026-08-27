@@ -38,9 +38,11 @@ Usage:
 import os
 import time
 import threading
+from urllib.parse import urlsplit
 
 import requests
 from flask import Flask, request, Response, jsonify, render_template_string
+from urllib3.exceptions import HTTPError as UpstreamReadError
 
 
 # ── Configuration (env-overridable, changeable at runtime via /__ids/config) ──
@@ -79,13 +81,12 @@ def _service_for(target_url):
 
 
 def _target_host(target_url):
-    """Extract host[:port] from a URL for connection grouping."""
-    without_scheme = target_url.split("://", 1)[-1]
-    return without_scheme.split("/", 1)[0]
+    """Keep the hostname separate from the port in observation metadata."""
+    return urlsplit(target_url).hostname
 
 
 # ── Feature vector construction from a proxied request/response ───────
-def _build_observation(target_url, req, resp, elapsed, upstream_ok):
+def _build_observation(target_url, req, resp, elapsed, upstream_ok, response_body=None):
     """
     Report what this proxy actually observed about one request.
 
@@ -95,12 +96,16 @@ def _build_observation(target_url, req, resp, elapsed, upstream_ok):
     """
     service = _service_for(target_url)
     host = _target_host(target_url)
+    dst_port = urlsplit(target_url).port or (443 if service == "http_443s" else 80)
     src_port = req.environ.get("REMOTE_PORT", 0) or 0
 
     # Bytes: request payload+headers out, response payload back.
     req_hdr_bytes = sum(len(k) + len(v) + 4 for k, v in req.headers.items())
     src_bytes = len(req.get_data() or b"") + req_hdr_bytes
-    dst_bytes = len(resp.content) if resp is not None else 0
+    # The proxy supplies the encoded body it actually forwards. Falling back
+    # to .content supports callers that already hold a buffered response.
+    dst_bytes = (len(response_body) if response_body is not None
+                 else len(resp.content) if resp is not None else 0)
 
     # `flag` is a TCP connection state, and the connection this proxy can
     # observe is the client's connection to the proxy — which, by the time we
@@ -141,8 +146,8 @@ def _build_observation(target_url, req, resp, elapsed, upstream_ok):
         "src_ip": req.remote_addr or "unknown",   # the client
         "dst_ip": host,                            # the protected app
         "src_port": src_port,
-        "dst_port": 443 if service == "http_443s" else 80,
-        "sensor": f"gateway:{host}",
+        "dst_port": dst_port,
+        "sensor": f"gateway:{host}:{dst_port}",
         "upstream_ok": bool(upstream_ok),
         "http_status": resp.status_code if resp is not None else None,
     }
@@ -234,6 +239,7 @@ def proxy(path):
     start = time.time()
     upstream_ok = True
     resp = None
+    response_body = b""
     try:
         resp = requests.request(
             method=request.method,
@@ -244,14 +250,25 @@ def proxy(path):
             cookies=request.cookies,
             allow_redirects=False,
             timeout=FORWARD_TIMEOUT,
+            stream=True,
         )
-    except requests.RequestException:
+        # Preserve the upstream representation byte-for-byte. .content would
+        # decode supported encodings but leave unsupported ones (e.g. br when
+        # Brotli is absent) compressed. Keep Content-Encoding with these raw
+        # bytes and let the browser decode what it advertised it can accept.
+        response_body = resp.raw.read(decode_content=False)
+    except (requests.RequestException, UpstreamReadError):
         upstream_ok = False
+    finally:
+        if resp is not None:
+            resp.close()
     elapsed = time.time() - start
 
     # Analyze the connection (never let analysis break the proxy path)
     try:
-        observed, meta = _build_observation(target, request, resp, elapsed, upstream_ok)
+        observed, meta = _build_observation(
+            target, request, resp, elapsed, upstream_ok, response_body=response_body
+        )
         _post_observation(observed, meta)
     except Exception as exc:  # noqa: BLE001 — analysis must be non-fatal
         app.logger.warning("IDS analysis failed: %s", exc)
@@ -259,10 +276,9 @@ def proxy(path):
     if not upstream_ok:
         return (f"Bad gateway: could not reach protected app at {target}", 502)
 
-    excluded = _HOP_BY_HOP | {"content-encoding"}
     out_headers = [(k, v) for k, v in resp.headers.items()
-                   if k.lower() not in excluded]
-    return Response(resp.content, status=resp.status_code, headers=out_headers)
+                   if k.lower() not in _HOP_BY_HOP]
+    return Response(response_body, status=resp.status_code, headers=out_headers)
 
 
 def main():

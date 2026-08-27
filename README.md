@@ -260,9 +260,10 @@ tests/test_observation.py           intake contract, one shared window vs fragme
 tests/test_heuristics.py            rule layer: fires, discriminates, ignores the model
 tests/test_best_weight_restore.py   early-stopping snapshot independence
 tests/test_sse_stream.py            live-feed cursor survives queue eviction
+tests/test_gateway.py               proxy forwards the upstream body byte-for-byte
 ```
 
-53 tests, `python -m unittest discover -s tests`.
+62 tests, `python -m unittest discover -s tests`.
 
 ## Project layout
 
