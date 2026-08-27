@@ -841,3 +841,8 @@ body {
 ::-webkit-scrollbar-thumb:hover {
     background: var(--accent-blue);
 }
+/* Abstention: the model refused to classify because the service is absent
+   from its training vocabulary. Deliberately neutral grey — it is neither a
+   threat nor a clean verdict, and colouring it as either would misreport it. */
+.severity-item.sev-unknown { border-left-color: #64748b; }
+.dist-bar.unknown-bar { background: #64748b; }

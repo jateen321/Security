@@ -96,6 +96,10 @@
                         <span class="sev-badge">INFO</span>
                         <span class="sev-count" id="sev-INFO">0</span>
                     </div>
+                    <div class="severity-item sev-unknown">
+                        <span class="sev-badge">UNKNOWN</span>
+                        <span class="sev-count" id="sev-UNKNOWN">0</span>
+                    </div>
                 </div>
             </div>
 
@@ -109,6 +113,13 @@
                             <div class="dist-bar dos-bar" id="bar-DoS" style="width:0%"></div>
                         </div>
                         <span class="dist-count" id="count-DoS">0</span>
+                    </div>
+                    <div class="dist-item">
+                        <span class="dist-label" title="Service absent from the model's training vocabulary — the model abstains rather than guessing">Unknown</span>
+                        <div class="dist-bar-bg">
+                            <div class="dist-bar unknown-bar" id="bar-Unknown" style="width:0%"></div>
+                        </div>
+                        <span class="dist-count" id="count-Unknown">0</span>
                     </div>
                     <div class="dist-item">
                         <span class="dist-label">Probe</span>
@@ -225,7 +236,8 @@
             'R2L': '#ec4899', 'U2R': '#a855f7'
         };
         const sevColors = {
-            'CRITICAL': '#dc2626', 'HIGH': '#ef4444', 'MEDIUM': '#f97316', 'INFO': '#22c55e'
+            'CRITICAL': '#dc2626', 'HIGH': '#ef4444', 'MEDIUM': '#f97316',
+            'INFO': '#22c55e', 'UNKNOWN': '#64748b'
         };
 
         // ── SSE handler ────────────────────────────────────────────────
@@ -294,14 +306,14 @@
                 document.getElementById('normal-count').textContent = (data.class_counts['Normal'] || 0).toLocaleString();
 
                 // Severity counts
-                ['CRITICAL', 'HIGH', 'MEDIUM', 'INFO'].forEach(s => {
+                ['CRITICAL', 'HIGH', 'MEDIUM', 'INFO', 'UNKNOWN'].forEach(s => {
                     const el = document.getElementById('sev-' + s);
                     if (el) el.textContent = (data.severity_counts[s] || 0).toLocaleString();
                 });
 
                 // Distribution bars
                 const total = Math.max(data.total_connections, 1);
-                ['DoS', 'Probe', 'R2L', 'U2R', 'Normal'].forEach(cls => {
+                ['DoS', 'Unknown', 'Probe', 'R2L', 'U2R', 'Normal'].forEach(cls => {
                     const count = data.class_counts[cls] || 0;
                     const pct = Math.min((count / total * 100), 100).toFixed(1);
                     const bar = document.getElementById('bar-' + cls);

@@ -1259,6 +1259,62 @@ false-positive rate. That needs a classification sweep and has not been run.
 
 ---
 
+## 15. The dashboard hid every abstention
+
+Found by opening the application and adding up the numbers on screen.
+
+Replayed 115 observations through `/ingest` — 45 http, 30 https
+(`http_443s`), 15 DNS, 25 zero-byte connections across a port range. The
+classifier returned 60 Normal, 20 DoS, 5 U2R and **30 Unknown**. The dashboard
+reported:
+
+```
+TOTAL CONNECTIONS  115
+THREATS DETECTED    25
+CLEAN TRAFFIC       60          25 + 60 = 85
+Severity: CRITICAL 5, HIGH 20, MEDIUM 0, INFO 60   = 85
+Attack Classification: DoS 20, Probe 0, R2L 0, U2R 5, Normal 60 = 85
+```
+
+**Thirty rows — 26% of all traffic — appeared in no summary panel.** The
+per-connection table showed them correctly as `UNKNOWN / Unknown / 0.0%`; every
+aggregate silently dropped them.
+
+Cause: `templates/dashboard.html` iterated fixed literal lists —
+`['CRITICAL','HIGH','MEDIUM','INFO']` for severity and
+`['DoS','Probe','R2L','U2R','Normal']` for the class distribution. Both predate
+the abstention gate (§7f), which introduced a sixth class and a fifth severity.
+The `Unknown` counts were in `/api/stats` the whole time; nothing read them.
+
+**Why it matters more than a cosmetic miscount.** Abstention is this project's
+central design decision — the model refuses rather than guessing on a service
+it never trained on. A dashboard that renders abstentions as absence reports
+the opposite: it looks like 115 connections were confidently handled, when 30
+were explicitly declined. It also inflates apparent coverage, which is exactly
+the sort of quiet overstatement the rest of this file exists to prevent.
+
+**Why it was invisible.** The numbers are only wrong in relation to each other.
+No panel is internally inconsistent, nothing errors, and the live table — the
+part anyone actually watches — is correct. It shows up only if you add the
+severity rows and compare them to the total, which no test did.
+
+**Fixed:** an `UNKNOWN` row in the severity grid and an `Unknown` bar in the
+class distribution, both in neutral grey (`#64748b`) rather than a threat or a
+clean colour, since an abstention is neither. Verified in the browser after the
+fix: severity sums to 115 and the class distribution sums to 115.
+
+**Rejected alternative.** Fold `Unknown` into `Clean Traffic`, so the two
+existing cards add to the total. That is the reading the gate was built to
+avoid — an unclassifiable connection is not an endorsed one, and §7f notes the
+gate suppresses genuine HTTPS attacks by an unmeasured amount. Counting them as
+clean would encode that unmeasured cost as zero.
+
+**Not fixed:** the literal lists are still literals, just longer. A seventh
+class would reintroduce the same bug. Deriving them from
+`label_encoder.classes_` plus `SEVERITY_MAP` would close it properly.
+
+---
+
 ## 8. Open issues
 
 Known, unfixed at time of writing. Resolved in commit `514ea36`: stale `input_dim=122` in `model.py`, the port-5000 docstring in `app.py`, four tracked `__pycache__/*.pyc` files, and 632 pre-fix alert records in `logs/alerts_2026-03-0{8,9}.jsonl` (500 of them U2R, almost all false positives from §7a and §7b).
@@ -1272,6 +1328,7 @@ Known, unfixed at time of writing. Resolved in commit `514ea36`: stale `input_di
 | ~~`/ingest` accepted an unauthenticated verdict~~ | `app.py` | **Fixed** — §14. Senders now post observations only; there is no verdict field to forge |
 | `/__ids/config` changes the proxy target with no auth | `gateway.py:209` | **High** — binds 0.0.0.0; a caller can point the proxy at an arbitrary destination |
 | **`S0`/`REJ` unreachable; 4 rerror features pinned at 0.0** | `feature_extractor.py:190` | **High** — §12. Needs a strict mask *plus* a named mid-session fallback |
+| Dashboard aggregates use hardcoded class/severity lists | `templates/dashboard.html` | Low — §15 fixed the symptom; a new class would recur |
 | Checkpoint records no epoch/seed provenance | `train.py:313` | Medium — §11 could only be diagnosed by an mtime match against a PNG |
 | `saved_model/feature_profile.json` untracked | `saved_model/` | Low — `saved_model/` is gitignored; the other artifacts predate that rule and stayed tracked. Nothing reads the JSON (`require_live_compatible()` validates `feature_columns` directly), so a clone still runs |
 
