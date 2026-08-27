@@ -16,6 +16,10 @@ on an assumption, the assumption is stated.
 8. [Open issues](#8-open-issues)
 9. [SMOTE vs class-weighted loss](#9-smote-vs-class-weighted-loss--the-benchmark-and-the-deployment-disagree)
 
+Additional session findings:
+
+- [18. RAG gateway verification](#18-rag-gateway-verification-2026-08-27)
+
 ---
 
 ## 1. Train/serve skew: the model could not be served
@@ -1644,3 +1648,32 @@ regression tests (40 tests). §7b's gate suppresses genuine HTTPS attacks by an
 unmeasured amount. §12 and the `service='other'` problem are open. The 33.6%
 figure predates the gate; the post-gate rate of 153 alerts (3.4%) is
 **predicted, not measured** — confirming it needs a sensor restart.
+
+---
+
+## 18. RAG gateway verification (2026-08-27)
+
+**Routing.** Browser → gateway `:8081` → RAG/Vite `:3000` → FastAPI `:8000`.
+The frontend now uses `/api`; Vite strips that prefix before forwarding.
+Adding CORS origins alone did not route API traffic through the gateway.
+Port 8081 serves its own `/__ids/config` page and proxies the RAG page at `/`.
+
+**Verified locally:**
+
+- Three direct requests to port 3000 added **0 IDS records**; three through
+  port 8081 added **3**, all classified Normal.
+- After the routing fix, the browser loaded **45 sources**. Selecting a saved
+  conversation returned HTTP 200 and increased IDS records **336 → 337**.
+- An ordinary page load increased records **313 → 336** and DoS alerts
+  **12 → 15**. These are suspected false positives; their cause and the general
+  false-positive rate remain unverified.
+
+**Limits.** This records HTTP observations, not individual packets:
+`SNIFFER_ENABLED=0`. Direct access to ports 3000/8000 and outbound Gemini calls
+bypass the gateway. Servers were localhost-only; Kali access, attack detection,
+question submission, and uploads were not tested. The gateway does not block
+attacks. Verification covered development mode only, with a 15-second timeout.
+
+**Metadata bug.** The gateway displayed `localhost:3000:80`. Host/port parsing
+was corrected in source; **54 tests passed**, but the running gateway was not
+restarted and still used the old code.
