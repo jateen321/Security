@@ -235,6 +235,11 @@ little signal while adding 13 dimensions of noise.
 - **`S0` and `REJ` are unreachable in live capture**, which also pins the four
   `rerror` features at 0.0 — they carry real values in training. Measured: 0 of
   12,109 live alerts. Unfixed. See findings 12.
+- **Classifying is not detecting.** With the relabel on, benign HTTPS scores
+  80/80 `Normal` and a zero-payload burst on 443 is caught as `DoS` at 100%,
+  but a 900 KB upload with no response and a 900-second 20-byte beacon both
+  read `Normal` above 99%. NSL-KDD has no label for exfiltration or C2
+  beaconing, and no threshold recovers what the label set never contained.
 - **NSL-KDD is from 1998–99.** No amount of tuning makes it represent modern
   traffic. The honest fix for deployment is a modern dataset.
 

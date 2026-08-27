@@ -1383,6 +1383,32 @@ this project has 4,508 connections — targets the deployment base rate directly
 and costs one function, no retrain. Untested here; recorded as the next
 experiment rather than a claim.
 
+### What the relabel actually restored, and what it did not
+
+With `IDS_HTTPS_POLICY=relabel`, an all-HTTPS workload of 80 connections
+classified 80/80 `Normal` — previously 80/80 `Unknown`. Zero false positives on
+that benign workload.
+
+But "classifies" is not "detects". Probing four HTTPS flow shapes through the
+live collector:
+
+| shape on port 443 | verdict |
+|---|---|
+| ordinary request/response | `Normal` 99.2% |
+| zero-payload burst, `RSTR` | **`DoS` 100.0%** |
+| 900 KB upload, no response | `Normal` 99.2% |
+| 900 s duration, 20 B each way | `Normal` 99.5% |
+
+So the relabel restores detection for flow shapes NSL-KDD contains — the
+zero-payload burst is recognisably its DoS signature — and leaves the model
+blind to shapes it never had: bulk exfiltration and low-and-slow beaconing both
+read as `Normal` with >99% confidence. That is a property of the 1998 label
+set, not of the relabel, and no threshold fixes it.
+
+The honest summary is that the gate traded false positives for missed attacks
+in one direction, and the relabel trades them back in the other. Neither is
+measured against ground truth, because this capture has none.
+
 **What this does not establish.** Nothing here says UNSW-NB15 is a bad dataset,
 only that it does not solve *this* problem. Its per-flow features (`sttl`,
 `swin`, `tcprtt`, `synack`, `ackdat`, and the `ct_*` family, the last computed
