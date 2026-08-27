@@ -8,7 +8,9 @@
       "port": 8081,
       "env": {
         "PROTECTED_URL": "http://localhost:3000",
-        "DASHBOARD_URL": "http://localhost:8080"
+        "DASHBOARD_URL": "http://localhost:8080",
+        "IDS_GATEWAY_TOKEN": "local-dev-token",
+        "IDS_ALLOWED_TARGETS": "http://localhost:3000,http://localhost:8000"
       }
     },
     {

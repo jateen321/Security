@@ -20,6 +20,7 @@ Additional session findings:
 
 - [18. RAG gateway verification](#18-rag-gateway-verification-2026-08-27)
 - [19. DoS false positives are edge-of-burst artifacts](#19-the-dos-false-positives-are-edge-of-burst-artifacts-2026-08-27)
+- [20. The gateway was an open proxy](#20-the-gateway-was-an-open-proxy-the-moment-it-had-a-public-ip-2026-08-27)
 
 ---
 
@@ -1762,3 +1763,75 @@ measured.
 one symptom go away on one workload, and §17's rules were only accepted
 because they were calibrated against 67,343 benign rows first. Recorded, and
 left open.
+
+---
+
+## 20. The gateway was an open proxy the moment it had a public IP (2026-08-27)
+
+Found while planning a GCP deployment, not by a scanner. The gateway binds
+`0.0.0.0` and `POST /__ids/config` set the proxy target with no credentials.
+
+**Demonstrated on the running gateway before the fix:**
+
+```
+current target: {"protected_url":"http://localhost:3000"}
+anonymous POST /__ids/config  ->  HTTP 200
+new target:     {"protected_url":"http://localhost:8080"}
+GET :8081/      ->  <title>IDS - Intrusion Detection System</title>
+```
+
+One unauthenticated request and the gateway served a different application.
+
+**Why a public IP makes that much worse.** The proxy forwards every client
+header except ten hop-by-hop names:
+
+```
+connection, content-length, host, keep-alive, proxy-authenticate,
+proxy-authorization, te, trailers, transfer-encoding, upgrade
+```
+
+`metadata-flavor` is not among them. Cloud instance metadata services are
+guarded by requiring exactly that header, on the assumption that a confused
+proxy will not send it. This one would. An anonymous client could therefore
+retarget the gateway at the metadata service, supply the header itself, and
+read the instance's service-account token — and the same path reaches anything
+else private the instance can route to.
+
+**Two controls, because either alone fails.** `IDS_GATEWAY_TOKEN` decides who
+may change the target; `IDS_ALLOWED_TARGETS` decides what it may be changed
+to. A token is the part most likely to leak — an env dump, a log line, a
+screenshot — and the allowlist is what keeps a leaked token away from the
+metadata service. Both default closed: with no token set, retargeting is
+disabled entirely and the target stays at the startup `PROTECTED_URL`, because
+the state that must be safe is the one nobody remembered to configure.
+
+`hmac.compare_digest` rather than `==`, since a string comparison returns at
+the first differing byte and leaks the correct prefix through timing. The
+token is accepted from a header or a form field and never from the query
+string, because URLs reach access logs, browser history, and `Referer`.
+
+**Rejected: bind to `127.0.0.1` instead.** Cheaper and strictly safer, and it
+makes the gateway useless — its entire function is to sit inline in front of
+an application other machines reach. It also gives nothing against anything
+already inside the network.
+
+**Verified against the running gateway after the fix:**
+
+| request | before | after |
+|---|---|---|
+| anonymous `POST /__ids/config` | 200, target changed | **403** |
+| anonymous `GET /__ids/target` | 200, disclosed | **403** |
+| valid token → `metadata.google.internal` | n/a | **403** |
+| valid token → `169.254.169.254` | n/a | **403** |
+| valid token → allowed origin | n/a | 200 |
+| anonymous `GET /__ids/config` | showed the URL | 200, `(hidden — supply the token)`, 0 occurrences of the internal URL |
+
+Proxying is unaffected: `/api/health` still returns the upstream body.
+13 tests in `tests/test_gateway_auth.py`; 75 in the suite.
+
+**What this does not fix.** The allowlist compares origins, so it does not
+defend against DNS rebinding — an allowed hostname that later resolves to a
+link-local address would still be reached. Blocking that needs resolution-time
+IP checks, which is not implemented. The dashboard's own `/ingest` is still
+unauthenticated, and it binds `0.0.0.0` too; anything that can reach it can
+inject observations. Both are open.

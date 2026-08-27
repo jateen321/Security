@@ -135,7 +135,11 @@ SNIFFER_ENABLED=0 python app.py                              # console only
 PROTECTED_URL="https://your-app.example.com" python gateway.py
 ```
 
-Retarget live at `http://localhost:8081/__ids/config`.
+Retarget live at `http://localhost:8081/__ids/config`. Retargeting is off
+unless `IDS_GATEWAY_TOKEN` is set, and a target is refused unless its origin
+is in `IDS_ALLOWED_TARGETS` — the gateway binds `0.0.0.0`, and an
+unauthenticated target change is an open proxy into whatever network the
+gateway can reach. See findings.md section 20.
 
 ## Live feature contract
 
@@ -261,9 +265,10 @@ tests/test_heuristics.py            rule layer: fires, discriminates, ignores th
 tests/test_best_weight_restore.py   early-stopping snapshot independence
 tests/test_sse_stream.py            live-feed cursor survives queue eviction
 tests/test_gateway.py               proxy forwards the upstream body byte-for-byte
+tests/test_gateway_auth.py          the runtime target is not anonymously changeable
 ```
 
-62 tests, `python -m unittest discover -s tests`.
+75 tests, `python -m unittest discover -s tests`.
 
 ## Project layout
 

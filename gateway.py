@@ -35,6 +35,7 @@ Usage:
     #    Change the target live at  http://localhost:8081/__ids/config
 """
 
+import hmac
 import os
 import time
 import threading
@@ -50,6 +51,29 @@ PROTECTED_URL = os.environ.get("PROTECTED_URL", "").rstrip("/")
 DASHBOARD_URL = os.environ.get("DASHBOARD_URL", "http://localhost:8080").rstrip("/")
 GATEWAY_PORT = int(os.environ.get("GATEWAY_PORT", "8081"))
 FORWARD_TIMEOUT = float(os.environ.get("FORWARD_TIMEOUT", "15"))
+
+# ── Access control for the runtime target ────────────────────────────
+#
+# The target is the only thing deciding where proxied traffic goes, and
+# /__ids/config used to change it on an unauthenticated POST. On a laptop
+# bound to loopback that is a convenience. On a cloud VM with a public address
+# it is an open proxy: an anonymous client points the gateway at the
+# provider's metadata service and — because the proxy forwards every header
+# outside _HOP_BY_HOP, `Metadata-Flavor` included — reads the instance's
+# service-account token. Measured before the fix: an anonymous POST changed
+# the target and the gateway served a different application on the next
+# request.
+#
+# Two independent controls, because either alone fails:
+#
+#   IDS_GATEWAY_TOKEN    who may change the target
+#   IDS_ALLOWED_TARGETS  what it may be changed to (comma-separated origins)
+#
+# The token stops strangers; the allowlist means a leaked token still cannot
+# reach the metadata service. Both default closed. With no token set the
+# target is fixed at whatever PROTECTED_URL was at startup, because the state
+# that must be safe is the one nobody remembered to configure.
+CONFIG_TOKEN = os.environ.get("IDS_GATEWAY_TOKEN", "")
 
 app = Flask(__name__)
 
@@ -175,6 +199,49 @@ def _post_observation(observed, meta):
         return None  # dashboard offline — never break the proxied request
 
 
+# ── Access-control helpers ───────────────────────────────────────────
+def _origin(url):
+    """`scheme://host[:port]` for `url`, lowercased, or None if unusable."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    origin = f"{parts.scheme}://{parts.hostname.lower()}"
+    if parts.port:
+        origin += f":{parts.port}"
+    return origin
+
+
+def _allowed_origins():
+    """
+    The origins the target is permitted to be set to.
+
+    IDS_ALLOWED_TARGETS if it is set, otherwise just the origin the process
+    started with. Deliberately not "empty means anything": an unconfigured
+    deployment must not be the more permissive one.
+    """
+    raw = os.environ.get("IDS_ALLOWED_TARGETS", "")
+    entries = [e.strip() for e in raw.split(",") if e.strip()] or [PROTECTED_URL]
+    return {o for o in (_origin(e) for e in entries) if o}
+
+
+def _token_ok(req):
+    """
+    True when the request carries the configured token.
+
+    hmac.compare_digest rather than ==, because a string comparison returns as
+    soon as two bytes differ. How long it takes therefore leaks how much of the
+    guess was right, and the token can be recovered a character at a time.
+    Constant-time comparison removes the signal.
+
+    Read from a header or a form field and never from the query string: URLs
+    are written to access logs, browser history, and Referer headers.
+    """
+    if not CONFIG_TOKEN:
+        return False
+    presented = req.headers.get("X-IDS-Token") or req.form.get("token") or ""
+    return hmac.compare_digest(presented, CONFIG_TOKEN)
+
+
 # ── Config page: feed / change the protected application URL ─────────
 _CONFIG_PAGE = """
 <!doctype html><meta charset=utf-8>
@@ -185,13 +252,17 @@ _CONFIG_PAGE = """
  background:#111827;color:#e2e8f0;font-size:15px} button{margin-top:12px;padding:10px 18px;
  border:0;border-radius:8px;background:#2563eb;color:#fff;font-size:15px;cursor:pointer}
  .cur{margin:14px 0;padding:12px;background:#111827;border-radius:8px;border:1px solid #1e293b}
- code{color:#38bdf8} a{color:#38bdf8}
+ code{color:#38bdf8} a{color:#38bdf8} .note{border-color:#334155;color:#fbbf24}
 </style>
 <h1>&#x1F6E1; IDS Gateway — Protected Application</h1>
-<div class=cur>Currently protecting: <code>{{ current or "(not set)" }}</code></div>
+<div class=cur>Currently protecting:
+ <code>{% if hidden %}(hidden — supply the token){% else %}{{ current or "(not set)" }}{% endif %}</code></div>
+{% if notice %}<div class="cur note">{{ notice }}</div>{% endif %}
 <form method=post>
  <label>Protected application URL</label>
  <input name=protected_url placeholder="https://your-app.example.com" value="{{ current }}">
+ <label>Gateway token</label>
+ <input name=token type=password autocomplete=off placeholder="IDS_GATEWAY_TOKEN">
  <button type=submit>Protect this URL</button>
 </form>
 <p>All traffic sent to this gateway (port {{ port }}) is forwarded to the target and analyzed.
@@ -201,19 +272,51 @@ Alerts stream to the dashboard console at <a href="{{ dash }}">{{ dash }}</a>.</
 
 @app.route("/__ids/config", methods=["GET", "POST"])
 def config_page():
+    """
+    Show the current target, and change it for a caller holding the token.
+
+    GET stays browsable without the token so the page is reachable, but it
+    discloses nothing: an unauthorised viewer is told the target is hidden
+    rather than shown the internal URL of the protected application.
+    """
+    authorised = _token_ok(request)
+    status, notice = 200, ""
+
     if request.method == "POST":
-        url = (request.form.get("protected_url") or "").strip().rstrip("/")
-        with _config_lock:
-            _config["protected_url"] = url
+        if not CONFIG_TOKEN:
+            status = 403
+            notice = ("Runtime changes are disabled: IDS_GATEWAY_TOKEN is not "
+                      "set. The target is fixed at the startup PROTECTED_URL.")
+        elif not authorised:
+            status, notice = 403, "Invalid or missing token."
+        else:
+            url = (request.form.get("protected_url") or "").strip().rstrip("/")
+            origin = _origin(url)
+            if origin is None or origin not in _allowed_origins():
+                status = 403
+                notice = ("Target not permitted. Add its origin to "
+                          "IDS_ALLOWED_TARGETS to allow it.")
+            else:
+                with _config_lock:
+                    _config["protected_url"] = url
+                notice = "Target updated."
+
     with _config_lock:
         current = _config["protected_url"]
-    return render_template_string(
-        _CONFIG_PAGE, current=current, port=GATEWAY_PORT, dash=DASHBOARD_URL
+    page = render_template_string(
+        _CONFIG_PAGE,
+        current=current if authorised else "",
+        hidden=not authorised,
+        notice=notice, port=GATEWAY_PORT, dash=DASHBOARD_URL,
     )
+    return page, status
 
 
 @app.route("/__ids/target", methods=["GET"])
 def get_target():
+    """The target, for callers holding the token. Nothing browses this."""
+    if not _token_ok(request):
+        return jsonify({"error": "unauthorised"}), 403
     with _config_lock:
         return jsonify({"protected_url": _config["protected_url"]})
 
@@ -289,8 +392,18 @@ def main():
 
     with _config_lock:
         target = _config["protected_url"]
-    print(f"  Protected URL : {target or '(unset — configure at /__ids/config)'}")
+    print(f"  Protected URL : {target or '(unset — set PROTECTED_URL)'}")
     print(f"  Dashboard     : {DASHBOARD_URL}")
+
+    # The process binds 0.0.0.0, so state the access-control posture plainly
+    # rather than making the operator infer it from the absence of a warning.
+    if CONFIG_TOKEN:
+        allowed = ", ".join(sorted(_allowed_origins())) or "(none)"
+        print(f"  Retargeting   : enabled with token; allowed origins: {allowed}")
+    else:
+        print("  Retargeting   : DISABLED (IDS_GATEWAY_TOKEN unset) — the target "
+              "is fixed at the startup PROTECTED_URL")
+
     print(f"\n  Gateway      : http://localhost:{GATEWAY_PORT}")
     print(f"  Configure    : http://localhost:{GATEWAY_PORT}/__ids/config")
     print("  Press Ctrl+C to stop.\n")
