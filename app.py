@@ -602,42 +602,60 @@ def api_export():
 
 # ── Main ─────────────────────────────────────────────────────────────
 
+def sniffer_enabled():
+    """SNIFFER_ENABLED=0 makes this a pure collector for remote sensors."""
+    return os.environ.get("SNIFFER_ENABLED", "1") != "0"
+
+
+def initialise(capture=None, log=print):
+    """
+    Load the model and start the capture worker. Returns the label encoder.
+
+    Deliberately not inside main(). A WSGI server never calls main() — gunicorn
+    imports `app:app` and serves it — and without this the dashboard boots,
+    renders the UI, answers /api/stats with 200, and then rejects every
+    observation with 503 "model not loaded". It looks alive and records
+    nothing. Measured before wsgi.py existed. Both entrypoints call this so
+    the two can never drift apart on what startup means.
+
+    The model loads unconditionally: remote sensors post observations and the
+    classification happens here, so it is needed even with the sniffer off.
+    """
+    capture = sniffer_enabled() if capture is None else capture
+
+    stats["start_time"] = time.time()
+    os.makedirs(LOGS_DIR, exist_ok=True)
+
+    log("Loading trained model ...")
+    nn, scaler, label_encoder, feature_columns = load_model_artifacts(require_live=True)
+    MODEL.update({"nn": nn, "scaler": scaler, "le": label_encoder,
+                  "cols": feature_columns})
+    log(f"  Model loaded. Classes: {list(label_encoder.classes_)}")
+
+    if capture:
+        log("Starting live packet capture ...")
+        extractor = LiveFeatureExtractor(interface=None, connection_timeout=5.0)
+        extractor.start()
+        worker = threading.Thread(
+            target=classification_worker, args=(extractor,), daemon=True,
+        )
+        worker.start()
+        log("Classification worker started.")
+    else:
+        log("Collector mode: local sniffer off — classifying remote observations.")
+
+    log(f"Alert logs: {LOGS_DIR}/")
+    return label_encoder
+
+
 def main():
     print("=" * 60)
     print("  Intrusion Detection System — Live Dashboard")
     print("  Professional Edition")
     print("=" * 60)
 
-    # SNIFFER_ENABLED=0 runs the dashboard as a pure console that only receives
-    # events from remote sensors (the gateway) via POST /ingest. Default: on.
-    sniffer_enabled = os.environ.get("SNIFFER_ENABLED", "1") != "0"
     port = int(os.environ.get("DASHBOARD_PORT", "8080"))
-
-    stats["start_time"] = time.time()
-    os.makedirs(LOGS_DIR, exist_ok=True)
-
-    # The model is loaded unconditionally: remote sensors post observations and
-    # the classification happens here, so the dashboard needs it even with the
-    # local sniffer switched off.
-    print("Loading trained model ...")
-    nn, scaler, label_encoder, feature_columns = load_model_artifacts(require_live=True)
-    MODEL.update({"nn": nn, "scaler": scaler, "le": label_encoder,
-                  "cols": feature_columns})
-    print(f"  Model loaded. Classes: {list(label_encoder.classes_)}")
-
-    if sniffer_enabled:
-        print("Starting live packet capture ...")
-        extractor = LiveFeatureExtractor(interface=None, connection_timeout=5.0)
-        extractor.start()
-
-        worker = threading.Thread(
-            target=classification_worker, args=(extractor,), daemon=True,
-        )
-        worker.start()
-        print("Classification worker started.")
-    else:
-        print("Collector mode: local sniffer off — classifying remote observations.")
-    print(f"Alert logs: {LOGS_DIR}/")
+    initialise()
 
     print(f"\n  Dashboard: http://localhost:{port}")
     print(f"  Export:    http://localhost:{port}/api/export")
