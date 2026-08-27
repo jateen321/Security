@@ -33,7 +33,8 @@ from flask import Flask, render_template, Response, jsonify, request
 
 from model import build_model
 from feature_extractor import LiveFeatureExtractor
-from feature_schema import require_live_compatible
+from feature_schema import OBSERVED_FEATURES, require_live_compatible
+from observation import FeatureAssembler, ObservationError, parse_observation
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(BASE_DIR, "saved_model")
@@ -138,6 +139,19 @@ stats_lock = threading.Lock()
 # what silently broke /stream (see findings.md section 13). SSE readers now seek by
 # entry["id"] — monotonic, assigned once, never reused — so eviction cannot
 # move an event out from under a client's cursor.
+# The collector's single view of the connection stream. Nineteen of the 28
+# live features are windowed statistics, not properties of any one connection,
+# so they must be derived where every sender is visible. Per-sender trackers
+# fragment them: 60 connections to one host split across two senders gives each
+# dst_host_count=30 while dst_host_same_src_port_rate doubles on the halved
+# denominator. See findings.md section 14.
+feature_assembler = FeatureAssembler(window_sec=2.0, buffer_size=100)
+
+# Model artifacts, loaded once at startup. The dashboard owns the model: remote
+# sensors ship observations and the classification happens here, so a sensor
+# has no verdict to forge and no model to distribute.
+MODEL = {}
+
 SSE_BACKLOG = 200
 classified_queue = deque(maxlen=SSE_BACKLOG)
 queue_lock = threading.Lock()
@@ -297,50 +311,73 @@ def _dump_features(features, meta, predicted_class, confidence):
         pass  # instrumentation must never break the sensor
 
 
-def classification_worker(extractor, nn_model, scaler, label_encoder, feature_columns):
-    """Background thread: poll the local packet sniffer, classify, and record."""
+def build_entry(features, meta, predicted_class, confidence, all_proba, source):
+    """
+    Assemble one dashboard record from a classified connection.
+
+    Shared by the local sniffer and by remote observations so that a record
+    means the same thing regardless of where the connection was seen. It used
+    to be duplicated here and in gateway.py, which is how the two paths drifted
+    apart on `is_attack` once already.
+    """
+    severity = SEVERITY_MAP.get(predicted_class, SEVERITY_MAP["Normal"])
+    mitre = MITRE_MAPPING.get(predicted_class, MITRE_MAPPING["Normal"])
+
+    return {
+        "src_ip": meta["src_ip"],
+        "dst_ip": meta["dst_ip"],
+        "src_port": meta["src_port"],
+        "dst_port": meta["dst_port"],
+        "protocol": features["protocol_type"],
+        "service": features["service"],
+        "flag": features["flag"],
+        "duration": features["duration"],
+        "src_bytes": features["src_bytes"],
+        "dst_bytes": features["dst_bytes"],
+        "predicted_class": predicted_class,
+        "confidence": round(confidence, 4),
+        "probabilities": all_proba,
+        "timestamp": meta.get("timestamp") or time.strftime("%H:%M:%S"),
+        "is_attack": predicted_class not in ("Normal", "Unknown"),
+        # Threat intelligence
+        "severity_level": severity["level"],
+        "severity_score": severity["score"],
+        "severity_color": severity["color"],
+        "mitre_tactic": mitre["tactic"],
+        "mitre_technique": mitre["technique"],
+        "mitre_description": mitre["description"],
+        "mitre_mitigation": mitre["mitigation"],
+        "source": source,
+        "sensor": meta.get("sensor", "local"),
+    }
+
+
+def classify_and_record(features, meta, source):
+    """Classify one assembled feature vector and record it. Returns the entry."""
+    predicted_class, confidence, all_proba = classify_connection(
+        features, MODEL["nn"], MODEL["scaler"], MODEL["le"], MODEL["cols"]
+    )
+    _dump_features(features, meta, predicted_class, confidence)
+    entry = build_entry(features, meta, predicted_class, confidence, all_proba, source)
+    return record_entry(entry)
+
+
+def classification_worker(extractor):
+    """
+    Background thread: poll the local packet sniffer, classify, and record.
+
+    The sniffer's own trackers are bypassed deliberately. Its windowed features
+    are computed from only the traffic it saw, which is correct while it is the
+    only sensor and wrong the moment a second one reports. Routing it through
+    the shared assembler means local and remote connections land in the same
+    window. See findings.md section 14.
+    """
     while True:
-        results = extractor.get_pending_results()
-        for result in results:
-            features = result["features"]
+        for result in extractor.get_pending_results():
+            observed = {f: result["features"][f] for f in OBSERVED_FEATURES}
             meta = result["meta"]
-
-            predicted_class, confidence, all_proba = classify_connection(
-                features, nn_model, scaler, label_encoder, feature_columns
-            )
-
-            _dump_features(features, meta, predicted_class, confidence)
-
-            severity = SEVERITY_MAP.get(predicted_class, SEVERITY_MAP["Normal"])
-            mitre = MITRE_MAPPING.get(predicted_class, MITRE_MAPPING["Normal"])
-
-            entry = {
-                "src_ip": meta["src_ip"],
-                "dst_ip": meta["dst_ip"],
-                "src_port": meta["src_port"],
-                "dst_port": meta["dst_port"],
-                "protocol": features["protocol_type"],
-                "service": features["service"],
-                "flag": features["flag"],
-                "duration": features["duration"],
-                "src_bytes": features["src_bytes"],
-                "dst_bytes": features["dst_bytes"],
-                "predicted_class": predicted_class,
-                "confidence": round(confidence, 4),
-                "probabilities": all_proba,
-                "timestamp": meta["timestamp"],
-                "is_attack": predicted_class not in ("Normal", "Unknown"),
-                # Threat intelligence
-                "severity_level": severity["level"],
-                "severity_score": severity["score"],
-                "severity_color": severity["color"],
-                "mitre_tactic": mitre["tactic"],
-                "mitre_technique": mitre["technique"],
-                "mitre_description": mitre["description"],
-                "mitre_mitigation": mitre["mitigation"],
-                "source": "sniffer",
-            }
-            record_entry(entry)
+            features = feature_assembler.assemble(observed, meta)
+            classify_and_record(features, meta, source="sniffer")
 
         time.sleep(0.5)
 
@@ -356,15 +393,43 @@ def dashboard():
 @app.route("/ingest", methods=["POST"])
 def ingest():
     """
-    Receive a pre-classified connection from a remote sensor (the reverse-proxy
-    gateway). Lets the dashboard run as a pure console, decoupled from the
-    local packet sniffer.
+    Receive one connection *observation* from a remote sensor and classify it.
+
+    The sensor sends only what it actually watched — the nine per-connection
+    facts. It does not send a verdict, and it does not send the nineteen
+    windowed features, for two separate reasons:
+
+      * It cannot know them. They are properties of the whole stream, and a
+        sensor sees only its own slice. Private per-sensor windows fragment
+        the counts (findings.md section 14).
+      * A verdict on the wire is a verdict that can be forged. The previous
+        version of this endpoint accepted `predicted_class` from anyone who
+        could reach it, so any caller could manufacture alerts and skew every
+        statistic on the dashboard.
+
+    Moving the model here removes both. There is no verdict field to trust,
+    and there is one window for every sender.
     """
-    entry = request.get_json(silent=True)
-    if not entry or "predicted_class" not in entry:
-        return jsonify({"error": "invalid entry"}), 400
-    recorded = record_entry(entry)
-    return jsonify({"status": "ok", "id": recorded["id"]})
+    payload = request.get_json(silent=True)
+    try:
+        observed, meta = parse_observation(payload)
+    except ObservationError as exc:
+        # Say which field and why. A sensor that is silently wrong about the
+        # contract keeps being wrong; the whole live-profile effort exists to
+        # stop unobservable fields turning into confident zeroes.
+        return jsonify({"error": str(exc)}), 400
+
+    if not MODEL:
+        return jsonify({"error": "model not loaded"}), 503
+
+    features = feature_assembler.assemble(observed, meta)
+    recorded = classify_and_record(features, meta, source="sensor")
+    return jsonify({
+        "status": "ok",
+        "id": recorded["id"],
+        "predicted_class": recorded["predicted_class"],
+        "confidence": recorded["confidence"],
+    })
 
 
 @app.route("/stream")
@@ -490,31 +555,32 @@ def main():
     stats["start_time"] = time.time()
     os.makedirs(LOGS_DIR, exist_ok=True)
 
-    if sniffer_enabled:
-        print("Loading trained model ...")
-        nn_model, scaler, label_encoder, feature_columns = load_model_artifacts(
-            require_live=True
-        )
-        print(f"  Model loaded. Classes: {list(label_encoder.classes_)}")
+    # The model is loaded unconditionally: remote sensors post observations and
+    # the classification happens here, so the dashboard needs it even with the
+    # local sniffer switched off.
+    print("Loading trained model ...")
+    nn, scaler, label_encoder, feature_columns = load_model_artifacts(require_live=True)
+    MODEL.update({"nn": nn, "scaler": scaler, "le": label_encoder,
+                  "cols": feature_columns})
+    print(f"  Model loaded. Classes: {list(label_encoder.classes_)}")
 
+    if sniffer_enabled:
         print("Starting live packet capture ...")
         extractor = LiveFeatureExtractor(interface=None, connection_timeout=5.0)
         extractor.start()
 
         worker = threading.Thread(
-            target=classification_worker,
-            args=(extractor, nn_model, scaler, label_encoder, feature_columns),
-            daemon=True,
+            target=classification_worker, args=(extractor,), daemon=True,
         )
         worker.start()
         print("Classification worker started.")
     else:
-        print("Console mode: packet sniffer disabled — receiving events via /ingest.")
+        print("Collector mode: local sniffer off — classifying remote observations.")
     print(f"Alert logs: {LOGS_DIR}/")
 
     print(f"\n  Dashboard: http://localhost:{port}")
     print(f"  Export:    http://localhost:{port}/api/export")
-    print(f"  Ingest:    http://localhost:{port}/ingest  (POST, from gateway)")
+    print(f"  Ingest:    http://localhost:{port}/ingest  (POST observations, from sensors)")
     print("  Press Ctrl+C to stop.\n")
     app.run(host="0.0.0.0", port=port, debug=False, threaded=True)
 

@@ -1178,6 +1178,87 @@ asserts the queue's cap comes from `deque.maxlen` rather than a call-site trim.
 
 ---
 
+## 14. Private trackers fragment the windowed features
+
+Found while designing the log-ingest collector, after an external reviewer
+argued the gateway and the sniffer produce different kinds of "connection".
+They do, but the sharper problem is that they *count* separately.
+
+**Nineteen of the 28 live features are not properties of a connection.**
+`count`, `srv_count`, the four `*error_rate` families, `same_srv_rate`,
+`diff_srv_rate`, `srv_diff_host_rate` and all ten `dst_host_*` fields answer
+questions like "how many connections to this host in the last 2 seconds" or
+"what fraction of the last 100 hit the same service". They exist only relative
+to a window of *other* connections. Verified as an exact partition:
+
+```
+time-window derived : 9
+host derived        : 10
+observed by sender  : 9   -> dst_bytes, duration, flag, land, protocol_type,
+                             service, src_bytes, urgent, wrong_fragment
+overlap             : none
+covers live profile : True   (9 + 19 = 28)
+```
+
+Each sensor process builds its own window. `gateway.py:66-67` instantiates
+`TimeWindowTracker` and `HostTracker` at module level; `LiveFeatureExtractor`
+instantiates its own pair at `feature_extractor.py:423-424`. Two processes,
+two windows, and neither can see the other's traffic — so a host watched by
+both is counted twice at half strength.
+
+**Measured.** 60 connections to one host, one service, all `SF`, fed first to
+a single tracker pair and then split alternately across two:
+
+| feature | one tracker | two sensors |
+|---|---|---|
+| `count` | 60 | 30 |
+| `srv_count` | 60 | 30 |
+| `dst_host_count` | 60 | 30 |
+| `dst_host_srv_count` | 60 | 30 |
+| `dst_host_same_src_port_rate` | 0.0167 | **0.0333** |
+
+Counts halve, which is the obvious half. The rate is the instructive half: it
+*doubles*, because the denominator halved while the matching connection stayed
+in the numerator. So fragmentation does not merely scale the features down —
+it moves different features in opposite directions, and rates are exactly what
+the model leans on for DoS and Probe.
+
+**Why it is invisible.** It cannot appear with one sensor running, and this
+repo has only ever run one. Of 12,109 live alert records, **all 12,109 carry
+`source=sniffer` and none carry `source=gateway`** — so the fragmentation has
+never actually occurred in any data measured here. It is latent, not observed.
+That is precisely why it is worth recording before the collector is built: the
+second sensor is the thing that triggers it, and adding sensors is the point
+of the feature being built.
+
+**Design consequence.** The collector — the only component that sees every
+sender — must own one window and derive those 19 itself. A sender ships the 9
+per-connection facts it genuinely observed. This is implemented in
+`observation.py` (`FeatureAssembler`), with the split declared in
+`feature_schema.py` and asserted at import to partition `LIVE_FEATURES`
+exactly, so editing one tuple without the other fails loudly instead of
+silently zero-filling a model input.
+
+It also removes a second problem for free. The current `/ingest` accepts a
+**finished verdict** (`gateway.py:158` classifies locally, then POSTs
+`predicted_class`), so anything that can reach the dashboard can assert an
+attack. If the collector accepts only observations and classifies them itself,
+there is no verdict field to forge — the same move as bounding the SSE queue
+with `deque(maxlen=...)` rather than a trim: make the wrong state
+unrepresentable instead of guarding against it.
+
+**Rejected alternative.** Keep per-sender trackers and reconcile the counts at
+the collector. That needs every sender's full window on the wire, not just its
+totals, since windows overlap in time and cannot be summed. Strictly more data
+for a strictly worse result.
+
+**What this does not establish.** The distortion is measured in the *features*,
+not in the *verdicts*. Nothing here shows how much a halved `dst_host_count`
+or a doubled rate changes the predicted class, or what it would do to the
+false-positive rate. That needs a classification sweep and has not been run.
+
+---
+
 ## 8. Open issues
 
 Known, unfixed at time of writing. Resolved in commit `514ea36`: stale `input_dim=122` in `model.py`, the port-5000 docstring in `app.py`, four tracked `__pycache__/*.pyc` files, and 632 pre-fix alert records in `logs/alerts_2026-03-0{8,9}.jsonl` (500 of them U2R, almost all false positives from §7a and §7b).
@@ -1188,6 +1269,8 @@ Known, unfixed at time of writing. Resolved in commit `514ea36`: stale `input_di
 | **Zero-payload flows are still classified** | `feature_extractor.py` | **High** — 39 of 52 flagged; see §7e |
 | Modern protocols (mDNS, FCM, Apple push) map to `service='other'` | `feature_extractor.py:28` | **High** — now the largest remaining source: 126 of the predicted 153 residual alerts (§7f). In-vocabulary, so the §7f gate does not apply |
 | Alert log records only attacks, and omits count/rate features | `app.py` | Medium — only **6 of 28** live features are recoverable from an alert record (`duration`, `protocol_type`, `service`, `flag`, `src_bytes`, `dst_bytes`); the 22 missing are `land`, `wrong_fragment`, `urgent` and every `count`/rate/`dst_host_*` field. Combined with 0 Normal rows, this blocks offline re-analysis. Worked around with `IDS_FEATURE_DUMP` |
+| ~~`/ingest` accepted an unauthenticated verdict~~ | `app.py` | **Fixed** — §14. Senders now post observations only; there is no verdict field to forge |
+| `/__ids/config` changes the proxy target with no auth | `gateway.py:209` | **High** — binds 0.0.0.0; a caller can point the proxy at an arbitrary destination |
 | **`S0`/`REJ` unreachable; 4 rerror features pinned at 0.0** | `feature_extractor.py:190` | **High** — §12. Needs a strict mask *plus* a named mid-session fallback |
 | Checkpoint records no epoch/seed provenance | `train.py:313` | Medium — §11 could only be diagnosed by an mtime match against a PNG |
 | `saved_model/feature_profile.json` untracked | `saved_model/` | Low — `saved_model/` is gitignored; the other artifacts predate that rule and stayed tracked. Nothing reads the JSON (`require_live_compatible()` validates `feature_columns` directly), so a clone still runs |
@@ -1207,31 +1290,84 @@ number in this file describes that checkpoint.
 
 ## Summary
 
-The project's defensible claim is not its accuracy score. It is this sequence:
+Fourteen findings, all measured. The project's defensible claim is not its
+accuracy score — it is that the score was interrogated until it gave up what
+it was hiding.
 
-1. Trained a model to 78.43% accuracy / 0.59 macro-F1 on NSL-KDD.
-2. Found it could not be served — 13 of its 41 input features are unobservable
-   at runtime (§1).
-3. Rebuilt the feature contract, made mismatch fail closed, and established
-   that the fix was free (§2, §3).
-4. Removed a class-weighting path that had never done anything, verifying
-   bit-identical loss before deleting (§4).
-5. Discovered the in-repo test harness was validating its own authorship
-   rather than the model, and deleted it (§6).
-6. Deployed against real traffic and measured a **52.6% false positive rate**,
-   then attributed it: a connection-direction bug (§7a, fixed), a byte-counting
-   bug (§7c, fixed), and a service label that matches nothing in the model's
-   vocabulary (§7b, no clean fix — NSL-KDD cannot represent benign HTTPS).
-7. Tested four class-balance strategies and found **macro-F1 could not tell
-   them apart (0.59-0.60) while their false-positive rates differed 3.8x**
-   (§9).
+### The through-line
 
-Steps 6 and 7 are the ones worth leading with. Benchmark numbers are common; a
-measured deployment gap with an attributed root cause is not, and neither is a
-demonstration that the headline metric is blind to the property that decides
-whether the system is usable.
+1. Trained a model to 78.43% accuracy / 0.59 macro-F1 on NSL-KDD (§2).
+2. Found it **could not be served**: 13 of its 41 inputs are unobservable at
+   runtime (§1). Rebuilt the feature contract to 28 live features, made
+   mismatch fail closed, and showed the cut was free (§2, §3).
+3. Found a class-weighting path that had **never done anything** — the weights
+   were computed after SMOTE had already equalised the classes, so every one
+   came out 1.0. Verified bit-identical loss before deleting (§4).
+4. Found the in-repo test harness was **validating its own authorship** rather
+   than the model, and deleted it (§6).
+5. Deployed against real traffic: **52.6% false positive rate**, later 33.6%.
+   Attributed it to reversed connection direction (§7a), transport-header byte
+   inflation (§7c), and a service label matching nothing in the vocabulary
+   (§7b) — the last worth 89.9% of all alerts.
+6. Answered §7b with **abstention** rather than a relabel: an all-zero service
+   block occurs in 0 of 125,973 training rows, so it is detectable, and the
+   check must precede `StandardScaler` because scaling destroys the signature
+   (§7f). Measured that the obvious alternative — relabelling 443 to http —
+   would not have helped: real port-80 traffic was already flagged at 38.0%
+   with identical median bytes and duration (§7g).
+7. Tested four class-balance strategies: **macro-F1 could not tell them apart
+   (0.59–0.60) while their false-positive rates differed 3.8x** (§9).
 
-**Current state.** §7a and §7c are fixed and covered by regression tests. The
-52.6% figure predates those fixes and has not been re-measured; it is not
-known what the rate is now. §7b remains, and it was the largest single bucket
-(601 of 928 alerts).
+### What the numbers are actually worth
+
+- 78.43% is **one seed's draw**. Three seeds span 1.72 pp (§2). Any comparison
+  smaller than that is noise.
+- The majority-class baseline is **43.08%**, so the headline is ~35 pp of real
+  signal, not 78 pp.
+- One-hot vs ordinal encoding of `service` is a **statistical tie**
+  (p=0.46/0.65) — the tie is broken by detectability, not accuracy (§10).
+- An MPS timing artifact nearly caused a wrong design decision; only an
+  ordering control caught it (§9c).
+- **The published checkpoint is the epoch-45 model, not the best-val-loss
+  model.** A shallow `.copy()` of `state_dict()` aliases the model's live
+  tensors, so "restore best weights" was a no-op (§11). The scores are real;
+  the provenance claim was not. Fixed, not retrained.
+
+### Where the sensor still lies to the model
+
+- **`S0` and `REJ` are unreachable.** `flags & 0x12` tests SYN *or* ACK, so the
+  client's own SYN marks the handshake complete. Confirmed at 0 of 12,109 live
+  alerts. Four `rerror` features are pinned at 0.0 live while carrying real
+  values in training (§12). **Open.**
+- **`service='other'`** swallows mDNS, FCM, ICMP and Apple push — the largest
+  remaining false-positive source, and in-vocabulary, so the gate does not
+  apply. **Open.**
+- **NSL-KDD is from 1998–99.** A 2025 survey recommends against using it for
+  benchmarking at all. No amount of tuning fixes that.
+
+### Defects found in the serving path, not the model
+
+- **The live feed went permanently silent after 200 connections.** A sliding
+  window read by an absolute list index: on first eviction the cursor parks
+  past the end forever. 200 of 600 events delivered (§13). Fixed and verified
+  end to end — 1,200 events, 0 gaps, 0 duplicates.
+- **Windowed features fragment across sensors.** 19 of 28 live features are
+  properties of the stream, not of a connection. Private per-sensor trackers
+  halve the counts and *double* the rates (§14). Fixed by moving the model and
+  the window into the collector, which also removed a forgeable verdict from
+  the wire.
+
+### The honest framing
+
+Benchmark numbers are common. What is not common is a measured deployment gap
+with an attributed root cause, a demonstration that the headline metric is
+blind to the property that decides usability, and a record of the hypotheses
+that were tested and turned out to be wrong — the SMOTE timing explanation
+(§9c), the 443-relabel (§7g), and the export-replay reconstruction (§7h) among
+them.
+
+**Current state.** §7a, §7c, §7f, §11, §13 and §14 are fixed and covered by
+regression tests (40 tests). §7b's gate suppresses genuine HTTPS attacks by an
+unmeasured amount. §12 and the `service='other'` problem are open. The 33.6%
+figure predates the gate; the post-gate rate of 153 alerts (3.4%) is
+**predicted, not measured** — confirming it needs a sensor restart.

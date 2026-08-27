@@ -42,13 +42,6 @@ import threading
 import requests
 from flask import Flask, request, Response, jsonify, render_template_string
 
-from app import (
-    load_model_artifacts,
-    classify_connection,
-    SEVERITY_MAP,
-    MITRE_MAPPING,
-)
-from feature_extractor import TimeWindowTracker, HostTracker
 
 # ── Configuration (env-overridable, changeable at runtime via /__ids/config) ──
 PROTECTED_URL = os.environ.get("PROTECTED_URL", "").rstrip("/")
@@ -62,12 +55,13 @@ app = Flask(__name__)
 _config = {"protected_url": PROTECTED_URL}
 _config_lock = threading.Lock()
 
-# Feature aggregators, shared across requests (thread-safe internally)
-time_tracker = TimeWindowTracker(window_sec=2.0)
-host_tracker = HostTracker(buffer_size=100)
-
-# Model artifacts loaded once at startup
-_MODEL = {"nn": None, "scaler": None, "le": None, "cols": None}
+# No model and no feature trackers here. The gateway reports what it observed
+# about one proxied request; the dashboard owns the model and derives the
+# windowed features from every sensor's traffic at once. Keeping private
+# trackers here fragmented those counts — 60 connections to one host split
+# across two sensors gave each dst_host_count=30 while the same_src_port rate
+# doubled on the halved denominator (findings.md section 14). Classifying here
+# also meant posting a verdict the dashboard had to take on trust.
 
 # Hop-by-hop headers that must not be forwarded (RFC 7230 §6.1)
 _HOP_BY_HOP = {
@@ -91,95 +85,89 @@ def _target_host(target_url):
 
 
 # ── Feature vector construction from a proxied request/response ───────
-def _build_features(target_url, req, resp, elapsed, upstream_ok):
+def _build_observation(target_url, req, resp, elapsed, upstream_ok):
     """
-    Build an NSL-KDD-compatible feature dict from one proxied connection.
+    Report what this proxy actually observed about one request.
 
-    Content fields are emitted as compatibility placeholders for old utilities,
-    but the live model profile never consumes them.
+    Only the nine per-connection facts. The nineteen windowed features are the
+    dashboard's job — it is the only component that sees every sensor, and
+    private trackers here fragmented the counts (findings.md section 14).
     """
     service = _service_for(target_url)
     host = _target_host(target_url)
     src_port = req.environ.get("REMOTE_PORT", 0) or 0
 
-    # Bytes: request payload+headers out, response payload back
+    # Bytes: request payload+headers out, response payload back.
     req_hdr_bytes = sum(len(k) + len(v) + 4 for k, v in req.headers.items())
     src_bytes = len(req.get_data() or b"") + req_hdr_bytes
     dst_bytes = len(resp.content) if resp is not None else 0
 
-    # Flag: SF = completed round-trip; REJ = upstream refused/unreachable;
-    # S0 = no meaningful response (e.g. server error with empty body)
-    if not upstream_ok:
-        flag = "REJ"
-    elif resp is not None and resp.status_code >= 500:
-        flag = "S0"
-    else:
-        flag = "SF"
+    # `flag` is a TCP connection state, and the connection this proxy can
+    # observe is the client's connection to the proxy — which, by the time we
+    # are running this code, has completed. So it is SF, always.
+    #
+    # The previous version mapped HTTP 500 to S0 and an upstream failure to
+    # REJ. Both are category errors: S0 means a SYN drew no reply, and REJ
+    # means the connection was refused, whereas a 500 is a *successful* round
+    # trip carrying an error, and an upstream failure still leaves the client's
+    # own connection established. Inventing TCP states from application status
+    # codes feeds fabricated serror/rerror rates into the model.
+    #
+    # The honest consequence is that `flag` from a reverse proxy is a constant
+    # and therefore carries no information. Upstream health is real, but it is
+    # not a TCP flag; it travels in the metadata instead.
+    flag = "SF"
 
-    features = {
-        # Basic (1-9)
+    observed = {
         "duration": int(elapsed),
         "protocol_type": "tcp",
         "service": service,
-        "flag": flag,
         "src_bytes": int(src_bytes),
         "dst_bytes": int(dst_bytes),
+        "flag": flag,
+        # `land` means source and destination are the same socket — genuinely
+        # observable here, and genuinely 0 for a proxied request.
         "land": 0,
+        # These two are IP/TCP header properties that a reverse proxy cannot
+        # see at all. 0 is an assumption, not an observation. It is the correct
+        # value for almost all traffic, which is exactly why it is dangerous:
+        # a sensor that cannot detect fragmentation attacks will always report
+        # that there are none.
         "wrong_fragment": 0,
         "urgent": 0,
-        # Legacy placeholders; excluded from the production live profile
-        "hot": 0, "num_failed_logins": 0, "logged_in": 1 if upstream_ok else 0,
-        "num_compromised": 0, "root_shell": 0, "su_attempted": 0, "num_root": 0,
-        "num_file_creations": 0, "num_shells": 0, "num_access_files": 0,
-        "num_outbound_cmds": 0, "is_host_login": 0, "is_guest_login": 0,
     }
 
-    # Time-based (23-31): request rate / error rate to the protected app
-    now = time.time()
-    time_tracker.add(now, host, service, flag)
-    features.update(time_tracker.get_features(host, service))
-
-    # Host-based (32-41): rolling window over recent connections to the app
-    host_tracker.add(host, service, flag, src_port)
-    features.update(host_tracker.get_features(host, service, src_port))
-
     meta = {
-        "src_ip": req.remote_addr or "unknown",   # the client/attacker
+        "src_ip": req.remote_addr or "unknown",   # the client
         "dst_ip": host,                            # the protected app
         "src_port": src_port,
         "dst_port": 443 if service == "http_443s" else 80,
-        "timestamp": time.strftime("%H:%M:%S"),
+        "sensor": f"gateway:{host}",
+        "upstream_ok": bool(upstream_ok),
+        "http_status": resp.status_code if resp is not None else None,
     }
-    return features, meta
+    return observed, meta
 
 
-def _emit_alert(features, meta):
-    """Classify the connection and POST the alert to the dashboard console."""
-    predicted_class, confidence, all_proba = classify_connection(
-        features, _MODEL["nn"], _MODEL["scaler"], _MODEL["le"], _MODEL["cols"]
-    )
-    severity = SEVERITY_MAP.get(predicted_class, SEVERITY_MAP["Normal"])
-    mitre = MITRE_MAPPING.get(predicted_class, MITRE_MAPPING["Normal"])
+def _post_observation(observed, meta):
+    """
+    Ship the observation to the dashboard, which classifies it.
 
-    entry = {
+    No verdict is sent. The dashboard used to accept `predicted_class` from
+    whatever posted it, so anything that could reach it could manufacture
+    alerts; there is now no verdict field on the wire to forge.
+    """
+    payload = {
         "src_ip": meta["src_ip"], "dst_ip": meta["dst_ip"],
         "src_port": meta["src_port"], "dst_port": meta["dst_port"],
-        "protocol": features["protocol_type"], "service": features["service"],
-        "flag": features["flag"], "duration": features["duration"],
-        "src_bytes": features["src_bytes"], "dst_bytes": features["dst_bytes"],
-        "predicted_class": predicted_class, "confidence": round(confidence, 4),
-        "probabilities": all_proba, "timestamp": meta["timestamp"],
-        "is_attack": predicted_class not in ("Normal", "Unknown"),
-        "severity_level": severity["level"], "severity_score": severity["score"],
-        "severity_color": severity["color"], "mitre_tactic": mitre["tactic"],
-        "mitre_technique": mitre["technique"], "mitre_description": mitre["description"],
-        "mitre_mitigation": mitre["mitigation"], "source": "gateway",
+        "sensor": meta["sensor"],
+        "observed": observed,
     }
     try:
-        requests.post(f"{DASHBOARD_URL}/ingest", json=entry, timeout=2)
-    except requests.RequestException:
-        pass  # dashboard offline — don't break the proxied request
-    return entry
+        resp = requests.post(f"{DASHBOARD_URL}/ingest", json=payload, timeout=2)
+        return resp.json() if resp.ok else None
+    except (requests.RequestException, ValueError):
+        return None  # dashboard offline — never break the proxied request
 
 
 # ── Config page: feed / change the protected application URL ─────────
@@ -263,8 +251,8 @@ def proxy(path):
 
     # Analyze the connection (never let analysis break the proxy path)
     try:
-        features, meta = _build_features(target, request, resp, elapsed, upstream_ok)
-        _emit_alert(features, meta)
+        observed, meta = _build_observation(target, request, resp, elapsed, upstream_ok)
+        _post_observation(observed, meta)
     except Exception as exc:  # noqa: BLE001 — analysis must be non-fatal
         app.logger.warning("IDS analysis failed: %s", exc)
 
@@ -281,10 +269,7 @@ def main():
     print("=" * 60)
     print("  IDS Reverse-Proxy Gateway (WAF-style sensor)")
     print("=" * 60)
-    print("Loading trained model ...")
-    nn, scaler, le, cols = load_model_artifacts(require_live=True)
-    _MODEL.update(nn=nn, scaler=scaler, le=le, cols=cols)
-    print(f"  Model loaded. Classes: {list(le.classes_)}")
+    print("  Sensor only — the dashboard holds the model and classifies.")
 
     with _config_lock:
         target = _config["protected_url"]
