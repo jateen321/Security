@@ -846,3 +846,19 @@ body {
    threat nor a clean verdict, and colouring it as either would misreport it. */
 .severity-item.sev-unknown { border-left-color: #64748b; }
 .dist-bar.unknown-bar { background: #64748b; }
+
+/* Marks a row whose service label was rewritten by policy before
+   classification (e.g. http_443s -> http). The verdict rests on an
+   assumption the model was never trained to check, so it is shown rather
+   than hidden. */
+.relabel-tag {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 5px;
+    font-size: 0.7em;
+    border-radius: 3px;
+    color: #fbbf24;
+    background: rgba(251, 191, 36, 0.12);
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    cursor: help;
+}

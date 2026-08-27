@@ -34,7 +34,9 @@ from flask import Flask, render_template, Response, jsonify, request
 from model import build_model
 from feature_extractor import LiveFeatureExtractor
 from feature_schema import OBSERVED_FEATURES, require_live_compatible
-from observation import FeatureAssembler, ObservationError, parse_observation
+from observation import (
+    FeatureAssembler, ObservationError, apply_service_policy, parse_observation,
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(BASE_DIR, "saved_model")
@@ -349,6 +351,10 @@ def build_entry(features, meta, predicted_class, confidence, all_proba, source):
         "mitre_mitigation": mitre["mitigation"],
         "source": source,
         "sensor": meta.get("sensor", "local"),
+        # Non-null when the classified service is not the one observed. The
+        # dashboard shows it so an `http` verdict on a TLS flow is never
+        # mistaken for one the model earned on its own vocabulary.
+        "service_relabelled_from": meta.get("service_relabelled_from"),
     }
 
 
@@ -376,6 +382,8 @@ def classification_worker(extractor):
         for result in extractor.get_pending_results():
             observed = {f: result["features"][f] for f in OBSERVED_FEATURES}
             meta = result["meta"]
+            observed, relabelled_from = apply_service_policy(observed)
+            meta["service_relabelled_from"] = relabelled_from
             features = feature_assembler.assemble(observed, meta)
             classify_and_record(features, meta, source="sniffer")
 
@@ -422,6 +430,8 @@ def ingest():
     if not MODEL:
         return jsonify({"error": "model not loaded"}), 503
 
+    observed, relabelled_from = apply_service_policy(observed)
+    meta["service_relabelled_from"] = relabelled_from
     features = feature_assembler.assemble(observed, meta)
     recorded = classify_and_record(features, meta, source="sensor")
     return jsonify({

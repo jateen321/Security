@@ -1315,6 +1315,83 @@ class would reintroduce the same bug. Deriving them from
 
 ---
 
+## 16. Switching to UNSW-NB15 would make the false positives worse
+
+The motivation was concrete: every connection worth watching in the target
+deployment is HTTPS, NSL-KDD has no TLS vocabulary, and ~74% of live traffic
+therefore abstains (§7f). UNSW-NB15 (2015) was the candidate replacement, and
+a widely-repeated claim is that its `service` column contains `ssl`.
+
+**The claim is technically true and practically worthless.** Measured on
+`UNSW_NB15_training-set.csv` (175,341 rows, 45 columns):
+
+| service | rows | share | attack rate |
+|---|---|---|---|
+| `-` | 94,168 | 53.71% | 61.2% |
+| `dns` | 47,294 | 26.97% | 84.2% |
+| `http` | 18,724 | 10.68% | 71.4% |
+| `smtp` | 5,058 | 2.88% | 68.8% |
+| `ftp-data` | 3,995 | 2.28% | 36.1% |
+| `ftp` | 3,428 | 1.96% | 64.5% |
+| `ssh` | 1,302 | 0.74% | 0.8% |
+| `pop3` | 1,105 | 0.63% | 99.6% |
+| **`ssl`** | **56** | **0.03%** | **100.0%** |
+
+`ssl` is 56 rows — 0.03% of the dataset — and **every one of them is an
+attack** (39 Exploits, 13 Generic, 4 DoS). There is not a single benign TLS
+record. A model trained on this learns `ssl => attack`, so switching would
+flag *100% of HTTPS traffic* rather than abstaining on it. Strictly worse than
+the current behaviour, which at least declines to accuse.
+
+Note also that the official feature documentation does not list `ssl` at all
+— it defines `service` as "http, ftp, smtp, ssh, dns, ftp-data, irc and (-) if
+not much used". The value exists in the published CSV but not in the schema
+description, which is the kind of discrepancy that makes a summary a bad
+substitute for opening the file.
+
+The fallback is no better. HTTPS not labelled `ssl` lands in `-`, which is
+**53.7% of the entire dataset at a 61.2% attack rate** — a catch-all with a
+built-in lean toward "attack". That is `service='other'` (§8) under a new name.
+
+### The finding underneath the finding
+
+The comparison that matters is not the vocabulary. It is the **base rate**:
+
+| corpus | rows | attack rate |
+|---|---|---|
+| NSL-KDD `KDDTrain+` | 125,973 | **46.5%** |
+| UNSW-NB15 training set | 175,341 | **68.1%** |
+| this project's own live capture (§7) | 4,508 | **~0%** |
+
+Both benchmark corpora are lab-balanced. Real traffic is overwhelmingly
+benign. A classifier trained where attacks are 46.5% of examples carries that
+prior into deployment and over-predicts attack; one trained at 68.1% carries a
+*stronger* one. **That is the mechanism behind the false-positive rate, and no
+dataset in this family fixes it — UNSW-NB15 makes it worse.**
+
+This also reframes §9's result. Four class-balance strategies produced
+macro-F1 within 0.59-0.60 while their false-positive rates differed 3.8x; the
+strategies were all adjusting the same mismatched prior, and macro-F1 on a
+balanced test set cannot see a prior error at all.
+
+### What actually follows
+
+The correct lever is not a new corpus but the **decision rule**. `argmax` over
+softmax outputs implicitly accepts the training prior. Choosing a threshold on
+the attack probability — calibrated against known-benign capture, of which
+this project has 4,508 connections — targets the deployment base rate directly
+and costs one function, no retrain. Untested here; recorded as the next
+experiment rather than a claim.
+
+**What this does not establish.** Nothing here says UNSW-NB15 is a bad dataset,
+only that it does not solve *this* problem. Its per-flow features (`sttl`,
+`swin`, `tcprtt`, `synack`, `ackdat`, and the `ct_*` family, the last computed
+over the same 100-connection window as `HostTracker`) are richer than
+NSL-KDD's and would suit a project that measured them. The measurement here is
+about vocabulary coverage and base rate, not about feature quality.
+
+---
+
 ## 8. Open issues
 
 Known, unfixed at time of writing. Resolved in commit `514ea36`: stale `input_dim=122` in `model.py`, the port-5000 docstring in `app.py`, four tracked `__pycache__/*.pyc` files, and 632 pre-fix alert records in `logs/alerts_2026-03-0{8,9}.jsonl` (500 of them U2R, almost all false positives from §7a and §7b).
@@ -1322,6 +1399,7 @@ Known, unfixed at time of writing. Resolved in commit `514ea36`: stale `input_di
 | Issue | Location | Severity |
 |---|---|---|
 | ~~`http_443s` matches no model vocabulary~~ | `app.py` | **Fixed** — abstention gate, §7f. Was 89.9% of all alerts |
+| Training base rate (46.5%) vs deployment (~0%) drives false positives | `train.py` / decision rule | **High** — §16; threshold calibration is the untested next step |
 | **Zero-payload flows are still classified** | `feature_extractor.py` | **High** — 39 of 52 flagged; see §7e |
 | Modern protocols (mDNS, FCM, Apple push) map to `service='other'` | `feature_extractor.py:28` | **High** — now the largest remaining source: 126 of the predicted 153 residual alerts (§7f). In-vocabulary, so the §7f gate does not apply |
 | Alert log records only attacks, and omits count/rate features | `app.py` | Medium — only **6 of 28** live features are recoverable from an alert record (`duration`, `protocol_type`, `service`, `flag`, `src_bytes`, `dst_bytes`); the 22 missing are `land`, `wrong_fragment`, `urgent` and every `count`/rate/`dst_host_*` field. Combined with 0 Normal rows, this blocks offline re-analysis. Worked around with `IDS_FEATURE_DUMP` |

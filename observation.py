@@ -20,6 +20,7 @@ dst_host_same_src_port_rate doubles on the halved denominator. Correct counts
 require one window, and one window requires a single owner.
 """
 
+import os
 import threading
 
 from feature_extractor import TimeWindowTracker, HostTracker
@@ -38,6 +39,60 @@ _INT_FIELDS = ("duration", "src_bytes", "dst_bytes", "land", "wrong_fragment", "
 _STR_FIELDS = ("protocol_type", "service", "flag")
 
 _REQUIRED_META = ("src_ip", "dst_ip", "src_port", "dst_port")
+
+
+# ── HTTPS policy ─────────────────────────────────────────────────────
+#
+# NSL-KDD was captured in 1998-99 and has no vocabulary entry for TLS. A
+# connection to port 443 resolves to `http_443s`, which matches none of the
+# model's 70 service_* columns, so the abstention gate declines it (findings
+# 7f). That is scientifically clean and operationally useless when every
+# connection worth watching is HTTPS: measured on real capture, ~74% of live
+# traffic returns Unknown.
+#
+# "relabel" treats port 443 as `http` on the grounds that TLS encrypts the
+# payload but leaves the flow shape — duration, byte counts, connection rates
+# — which is what the model actually consumes.
+#
+# This is a judgement call and the repo does not pretend otherwise. Two
+# measured caveats:
+#
+#   * It buys verdicts, not correctness. Relabelling does not fix the false
+#     positives: real port-80 traffic was already flagged at 38.0% (19 of 50)
+#     with the same median bytes and duration as traffic that was not
+#     (findings 7g).
+#   * An `http` verdict on a relabelled row rests on an assumption the model
+#     was never trained to check. Every such row is therefore tagged, and the
+#     dashboard shows the tag, so no verdict silently inherits the assumption.
+#
+# Set IDS_HTTPS_POLICY=abstain to restore the gate's original behaviour.
+HTTPS_POLICY = os.environ.get("IDS_HTTPS_POLICY", "relabel").strip().lower()
+
+# Observed label -> label used for classification.
+SERVICE_RELABELS = {"http_443s": "http"}
+
+
+def apply_service_policy(observed):
+    """
+    Return (observed, relabelled_from).
+
+    Kept separate from parse_observation on purpose: parsing establishes what
+    the sensor saw, and this decides what to do about it. Mixing them would
+    make the recorded observation a lie about the capture.
+
+    Must run BEFORE FeatureAssembler.assemble(): `service` keys both trackers,
+    so relabelling afterwards would compute the windowed features against one
+    service name and classify under another.
+    """
+    if HTTPS_POLICY != "relabel":
+        return observed, None
+
+    original = observed.get("service")
+    target = SERVICE_RELABELS.get(original)
+    if target is None:
+        return observed, None
+
+    return dict(observed, service=target), original
 
 
 class ObservationError(ValueError):

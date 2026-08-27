@@ -254,7 +254,7 @@
                 <td class="mono">${d.src_ip}<span class="port">:${d.src_port}</span></td>
                 <td class="mono">${d.dst_ip}<span class="port">:${d.dst_port}</span></td>
                 <td>${d.protocol.toUpperCase()}</td>
-                <td>${d.service}</td>
+                <td>${d.service}${d.service_relabelled_from ? `<span class="relabel-tag" title="Observed as ${d.service_relabelled_from}; classified as ${d.service}. NSL-KDD has no TLS vocabulary, so this verdict rests on treating encrypted traffic as its cleartext equivalent.">~${d.service_relabelled_from}</span>` : ''}</td>
                 <td class="mono">${formatBytes(d.src_bytes)} / ${formatBytes(d.dst_bytes)}</td>
                 <td><span class="sev-tag" style="background:${sevColors[d.severity_level] || '#666'}">${d.severity_level}</span></td>
                 <td>

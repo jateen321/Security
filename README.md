@@ -207,7 +207,17 @@ little signal while adding 13 dimensions of noise.
 - **The abstention gate suppresses genuine HTTPS attacks along with the false
   ones.** The capture used to develop it has no ground truth, so that cost is
   **unmeasured, not zero**.
-- **Roughly 74% of live traffic now returns `Unknown`.** That is the accurate
+- **HTTPS is classified as `http` by policy, not by the model's own
+  vocabulary.** NSL-KDD has no TLS entry, so `IDS_HTTPS_POLICY=relabel`
+  (default) treats port 443 as `http` and tags every such row in the dashboard.
+  §7g measured that this buys verdicts, not correctness. Set
+  `IDS_HTTPS_POLICY=abstain` to restore the gate.
+- **Switching to a modern dataset does not fix this.** UNSW-NB15's `ssl`
+  category is 56 rows of 175,341 and is **100% attack** — training on it would
+  flag all HTTPS. Its base rate is 68.1% attack against ~0% in real traffic,
+  versus NSL-KDD's 46.5%; the false-positive problem is a base-rate mismatch,
+  not a vocabulary gap. See findings 16.
+- **Roughly 74% of live traffic returned `Unknown` before the relabel policy.** That is the accurate
   statement of what a 1999-vintage dataset can do against modern encrypted
   traffic — NSL-KDD contains no concept of benign HTTPS.
 - **The post-gate false-positive rate is predicted, not yet measured.** The
