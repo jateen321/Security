@@ -13,6 +13,7 @@ shell script has no way to know that. It only records "measuring happened".
 
 import json
 import os
+import re
 import sys
 
 BASE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -22,17 +23,61 @@ FINDINGS = os.path.join(BASE, "findings.md")
 
 _BOILERPLATE = ("cd ", "export ", "echo ", "set ", "source ", "mkdir ", "ls ")
 
+# Lines inside a heredoc that are never the point of the diagnostic.
+_SCRIPT_NOISE = ("import ", "from ", "sys.path", "warnings.", "@", "def ",
+                 "class ", "try:", "else:", "pass", "return")
 
-def _summarise(command):
-    """First line that actually does something, for the Stop reminder."""
-    for line in command.strip().splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
+# `cmd <<'EOF'`, `cmd <<EOF`, `cmd <<-"EOF"` — the delimiter is what ends it.
+_HEREDOC = re.compile(r"<<-?\s*[\'\"]?([A-Za-z_][A-Za-z0-9_]*)[\'\"]?")
+
+
+def _heredoc_body(lines):
+    """
+    The lines inside the first heredoc, or None if the command opens none.
+
+    Every diagnostic in this project is `python - <<'PY' ... PY`, so the first
+    line is always the invocation. Summarising it produced reminders that read
+    `python3 - <<'PYEOF'` and named nothing that was measured.
+    """
+    for index, line in enumerate(lines):
+        match = _HEREDOC.search(line)
+        if not match:
             continue
-        if any(line.startswith(b) for b in _BOILERPLATE):
+        delimiter = match.group(1)
+        body = []
+        for following in lines[index + 1:]:
+            if following.strip() == delimiter:
+                break
+            body.append(following)
+        return body
+    return None
+
+
+def _first_meaningful(lines, noise):
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or line.startswith('"""'):
+            continue
+        if any(line.startswith(prefix) for prefix in noise):
             continue
         return line[:120]
-    return command.strip().splitlines()[0][:120]
+    return None
+
+
+def _summarise(command):
+    """
+    The line that best says what a command measured, for the Stop reminder.
+
+    Prefers the heredoc body when there is one, because the shell line that
+    opens a heredoc describes the interpreter and not the measurement.
+    """
+    lines = command.strip().splitlines()
+    body = _heredoc_body(lines)
+    if body:
+        inside = _first_meaningful(body, _SCRIPT_NOISE)
+        if inside:
+            return inside
+    return _first_meaningful(lines, _BOILERPLATE) or lines[0][:120]
 
 # Substrings that indicate a command is probing the model or the dataset,
 # rather than routine file/git work.

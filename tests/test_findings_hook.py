@@ -18,6 +18,7 @@ HOOKS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HOOKS)
 
 from findings_sections import parse_sections, similar_sections, tokens  # noqa: E402
+from track_analysis import _summarise  # noqa: E402
 
 _SECTION = """
 ## {n}. {title}
@@ -48,6 +49,48 @@ class SectionParsingTests(unittest.TestCase):
         # those words must carry no signal at all.
         self.assertEqual(tokens("the model measured a feature of the dataset"),
                          set())
+
+
+class SummaryTests(unittest.TestCase):
+    """
+    The reminder has to name what was measured, or it cannot be acted on.
+
+    Every diagnostic in this project is a heredoc, so the first line is always
+    the interpreter invocation and never the measurement.
+    """
+
+    def test_a_heredoc_is_summarised_from_its_body(self):
+        command = ("./venv/bin/python - <<'PY'\n"
+                   "import pandas as pd\n"
+                   "from preprocess import COLUMN_NAMES\n"
+                   'df = pd.read_csv("data/KDDTrain+.txt", names=COLUMN_NAMES)\n'
+                   "PY")
+        self.assertEqual(_summarise(command),
+                         'df = pd.read_csv("data/KDDTrain+.txt", names=COLUMN_NAMES)')
+
+    def test_comments_and_docstrings_are_not_the_summary(self):
+        command = ("python3 - <<'PYEOF'\n"
+                   "# set up the sweep\n"
+                   "import pathlib\n"
+                   "count = sweep(model)\n"
+                   "PYEOF")
+        self.assertEqual(_summarise(command), "count = sweep(model)")
+
+    def test_quoted_and_unquoted_delimiters_both_parse(self):
+        for opener, delim in (("<<'PY'", "PY"), ("<<PY", "PY"),
+                              ('<<-"EOF"', "EOF")):
+            with self.subTest(opener=opener):
+                command = f"python - {opener}\nresult = classify(row)\n{delim}"
+                self.assertEqual(_summarise(command), "result = classify(row)")
+
+    def test_a_plain_shell_command_is_unchanged(self):
+        command = "curl -s http://localhost:8080/api/stats | python3 -m json.tool"
+        self.assertEqual(_summarise(command), command)
+
+    def test_an_all_boilerplate_heredoc_falls_back_to_the_opener(self):
+        # Better to admit the opener than to invent a summary from noise.
+        command = "./venv/bin/python - <<'PY'\nimport json\nPY"
+        self.assertEqual(_summarise(command), "./venv/bin/python - <<'PY'")
 
 
 class SimilarityTests(unittest.TestCase):
