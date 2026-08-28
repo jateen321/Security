@@ -1865,7 +1865,7 @@ sender cannot probe the observation contract through validation errors either.
 | request | result |
 |---|---|
 | `POST /ingest` from `127.0.0.1`, no token configured | 200 |
-| same request to `192.168.0.113:8080` (off-host) | **403** |
+| same request to `198.51.100.23:8080` (off-host) | **403** |
 | gateway page load through `:8081` | records 1 → 3, unaffected |
 
 7 tests in `tests/test_ingest_auth.py`; 101 in the suite.
