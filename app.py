@@ -11,11 +11,13 @@ Professional-grade features:
   - CSV export of captured connections
 
 Usage:
-    sudo venv/bin/python app.py
+    sudo venv/bin/python app.py            # live packet capture (needs root)
+    python app.py --replay                 # offline replay, no root needed
 
-Then open http://localhost:5000 in your browser.
+Then open http://localhost:8080 in your browser.
 """
 
+import argparse
 import os
 import json
 import time
@@ -32,13 +34,18 @@ import torch
 from flask import Flask, render_template, Response, jsonify, request
 
 from model import build_model
-from feature_extractor import LiveFeatureExtractor
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(BASE_DIR, "saved_model")
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
 
+DEFAULT_PORT = 8080
+
 app = Flask(__name__)
+
+# Traffic source description, surfaced via /api/stats so the dashboard can
+# state plainly whether it is showing live capture or a replay.
+source_info = {"mode": "live", "description": "live packet capture"}
 
 # ── Threat Intelligence Mapping ──────────────────────────────────────
 
@@ -221,6 +228,8 @@ def classification_worker(extractor, nn_model, scaler, label_encoder, feature_co
                 "timestamp": meta["timestamp"],
                 "datetime": datetime.now().isoformat(),
                 "is_attack": predicted_class != "Normal",
+                # Present only in replay mode, where ground truth is known.
+                "true_label": meta.get("true_label"),
                 # Threat intelligence
                 "severity_level": severity["level"],
                 "severity_score": severity["score"],
@@ -308,6 +317,8 @@ def api_stats():
             "recent_alerts": stats["recent_alerts"][-10:],
             "top_sources": top_src,
             "top_destinations": top_dst,
+            "source_mode": source_info["mode"],
+            "source_description": source_info["description"],
         })
 
 
@@ -357,19 +368,84 @@ def api_export():
 
 # ── Main ─────────────────────────────────────────────────────────────
 
+def parse_args():
+    """Parse command-line options."""
+    parser = argparse.ArgumentParser(
+        description="Live intrusion detection dashboard.",
+    )
+    parser.add_argument(
+        "--replay",
+        action="store_true",
+        help="Replay recorded NSL-KDD connections instead of capturing live "
+             "packets. Needs no root and no scapy — use this for demos.",
+    )
+    parser.add_argument(
+        "--rate", type=float, default=3.0,
+        help="Replay speed in connections per second (default: 3.0).",
+    )
+    parser.add_argument(
+        "--seed", type=int, default=None,
+        help="Seed for a reproducible replay.",
+    )
+    parser.add_argument(
+        "--interface", default=None,
+        help="Network interface to capture on (default: scapy's default).",
+    )
+    parser.add_argument(
+        "--port", type=int, default=DEFAULT_PORT,
+        help=f"Port to serve the dashboard on (default: {DEFAULT_PORT}).",
+    )
+    return parser.parse_args()
+
+
+def build_source(args):
+    """Create the traffic source — replay or live capture — and start it."""
+    if args.replay:
+        from replay_source import ReplayFeatureExtractor
+
+        print("Starting offline replay (no packet capture) ...")
+        extractor = ReplayFeatureExtractor(rate=args.rate, seed=args.seed)
+        extractor.start()
+        source_info["mode"] = "replay"
+        source_info["description"] = f"replay of {extractor.source_name}"
+        return extractor
+
+    from feature_extractor import LiveFeatureExtractor
+
+    print("Starting live packet capture ...")
+    extractor = LiveFeatureExtractor(
+        interface=args.interface, connection_timeout=5.0
+    )
+    extractor.start()
+    source_info["mode"] = "live"
+    source_info["description"] = (
+        f"live capture on {args.interface or 'default interface'}"
+    )
+    return extractor
+
+
 def main():
+    args = parse_args()
+
     print("=" * 60)
     print("  Intrusion Detection System — Live Dashboard")
     print("  Professional Edition")
     print("=" * 60)
 
     print("Loading trained model ...")
-    nn_model, scaler, label_encoder, feature_columns = load_model_artifacts()
+    try:
+        nn_model, scaler, label_encoder, feature_columns = load_model_artifacts()
+    except FileNotFoundError:
+        raise SystemExit(
+            "Trained model not found in saved_model/. "
+            "Run `python download_dataset.py && python train.py` first."
+        )
     print(f"  Model loaded. Classes: {list(label_encoder.classes_)}")
 
-    print("Starting live packet capture ...")
-    extractor = LiveFeatureExtractor(interface=None, connection_timeout=5.0)
-    extractor.start()
+    try:
+        extractor = build_source(args)
+    except RuntimeError as exc:
+        raise SystemExit(f"\nERROR: {exc}")
 
     stats["start_time"] = time.time()
     os.makedirs(LOGS_DIR, exist_ok=True)
@@ -383,10 +459,14 @@ def main():
     print("Classification worker started.")
     print(f"Alert logs: {LOGS_DIR}/")
 
-    print("\n  Dashboard: http://localhost:8080")
-    print("  Export:    http://localhost:8080/api/export")
+    print(f"\n  Source:    {source_info['description']}")
+    print(f"  Dashboard: http://localhost:{args.port}")
+    print(f"  Export:    http://localhost:{args.port}/api/export")
     print("  Press Ctrl+C to stop.\n")
-    app.run(host="0.0.0.0", port=8080, debug=False, threaded=True)
+    try:
+        app.run(host="0.0.0.0", port=args.port, debug=False, threaded=True)
+    finally:
+        extractor.stop()
 
 
 if __name__ == "__main__":

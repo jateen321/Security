@@ -6,7 +6,7 @@ A deep learning approach to real-time network intrusion detection using **PyTorc
 
 ```
 Security/
-├── data/                      # Dataset (auto-downloaded)
+├── data/                      # Dataset (auto-downloaded, not in git)
 ├── saved_model/               # Trained model and preprocessing artifacts
 ├── results/                   # Evaluation plots (ROC, PR curves, etc.)
 ├── logs/                      # Alert logs (JSONL, auto-generated)
@@ -21,6 +21,8 @@ Security/
 ├── evaluate.py                # Evaluation + ROC/PR curves
 ├── predict.py                 # Classify single samples
 ├── feature_extractor.py       # Live packet capture + feature extraction
+├── replay_source.py           # Offline traffic source for demos (no root)
+├── simulate_attacks.py        # Attack scenario suite + detection report
 ├── app.py                     # Flask web app with live dashboard
 ├── requirements.txt           # Python dependencies
 └── README.md
@@ -44,13 +46,34 @@ python train.py
 python evaluate.py
 ```
 
-### 3. Launch live dashboard
+### 3. Launch the dashboard
+
+**Offline replay** — recommended for demos. Replays recorded NSL-KDD
+connections through the live classification path. No root, no packet capture,
+deterministic:
+
+```bash
+python app.py --replay              # ~3 connections/sec
+python app.py --replay --rate 10 --seed 42
+```
+
+**Live capture** — classifies real traffic off the wire. Requires root:
 
 ```bash
 sudo venv/bin/python app.py
 ```
 
-Open **http://localhost:5000** in your browser.
+Open **http://localhost:8080** in your browser (override with `--port`).
+
+### 4. Run the attack simulation suite
+
+Classifies 15 hand-built attack scenarios (three per class) and reports
+per-class detection rates to `results/simulation_report.json`. Runs in
+seconds and needs no dataset or capture:
+
+```bash
+python simulate_attacks.py
+```
 
 ## Live Dashboard Features
 
@@ -85,6 +108,8 @@ Open **http://localhost:5000** in your browser.
 
 ## API Endpoints
 
+All endpoints are served on port **8080** by default.
+
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/` | GET | Live monitoring dashboard |
@@ -105,3 +130,15 @@ Open **http://localhost:5000** in your browser.
 | U2R | 0.17 | 0.39 | 0.24 |
 
 **Overall Accuracy**: 77.80% | **Dataset**: NSL-KDD (125,973 train / 22,544 test)
+
+The weak R2L recall and U2R precision are expected on this benchmark: the
+NSL-KDD test set deliberately contains attack types absent from the training
+set, and those two classes are the rarest. They are reported here rather than
+hidden behind the headline accuracy figure.
+
+## Notes
+
+- `data/` and `logs/` are not tracked in git — run `download_dataset.py` to
+  fetch the dataset; alert logs are generated at runtime.
+- The trained model in `saved_model/` is committed (315 KB) so the dashboard
+  and prediction scripts run without retraining first.

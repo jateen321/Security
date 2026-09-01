@@ -15,6 +15,7 @@ Outputs:
     - Training plot → results/training_history.png
 """
 
+import copy
 import os
 
 import numpy as np
@@ -246,7 +247,9 @@ def main():
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             patience_counter = 0
-            best_state = model.state_dict().copy()
+            # deepcopy: state_dict() returns live references to the model's
+            # parameter tensors, which keep mutating as training continues.
+            best_state = copy.deepcopy(model.state_dict())
         else:
             patience_counter += 1
             if patience_counter >= EARLY_STOP_PATIENCE:

@@ -53,7 +53,6 @@ ATTACK_MAP = {
     # U2R attacks
     "buffer_overflow": "U2R", "loadmodule": "U2R", "rootkit": "U2R",
     "perl": "U2R", "sqlattack": "U2R", "xterm": "U2R", "ps": "U2R",
-    "httptunnel": "R2L",
 }
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))

@@ -9,20 +9,20 @@ venv/
 .vscode/
 .idea/
 
-# Python Cache
+# Python cache
 __pycache__/
 *.py[cod]
 *$py.class
 
-# Project specific data and artifacts
+# Dataset — fetched by download_dataset.py, not tracked (19 MB)
 data/
-saved_model/
+
+# Runtime alert logs (may contain real network addresses)
 logs/
-results/
 
-# Model Files
-*.pth
-*.pkl
-
-# Generated Exports
+# Generated exports
 *.csv
+
+# saved_model/ and results/ ARE tracked on purpose: the trained model is
+# small (315 KB) and keeps the demo runnable without retraining, and the
+# evaluation plots are part of the project's documentation.

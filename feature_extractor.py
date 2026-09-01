@@ -13,6 +13,7 @@ Feature Groups:
 Requires root/sudo for packet capture.
 """
 
+import os
 import time
 import threading
 from collections import defaultdict, deque
@@ -393,6 +394,7 @@ class LiveFeatureExtractor:
 
         # Control
         self.running = False
+        self.capture_error = None
         self._cleanup_thread = None
         self._capture_thread = None
 
@@ -496,16 +498,28 @@ class LiveFeatureExtractor:
 
     def _capture_loop(self):
         """Sniff packets on the specified interface."""
-        sniff(
-            iface=self.interface,
-            prn=self._packet_callback,
-            store=False,
-            stop_filter=lambda _: not self.running,
-        )
+        try:
+            sniff(
+                iface=self.interface,
+                prn=self._packet_callback,
+                store=False,
+                stop_filter=lambda _: not self.running,
+            )
+        except Exception as exc:
+            # Without this the thread dies silently and the dashboard just
+            # stays empty forever — the most common cause is missing root.
+            self.capture_error = exc
+            self.running = False
 
-    def start(self):
-        """Start live capture in background threads."""
+    def start(self, startup_grace=1.5):
+        """
+        Start live capture in background threads.
+
+        Waits `startup_grace` seconds and raises RuntimeError if the sniffer
+        failed to come up, rather than reporting success and capturing nothing.
+        """
         self.running = True
+        self.capture_error = None
 
         self._capture_thread = threading.Thread(
             target=self._capture_loop, daemon=True
@@ -516,6 +530,20 @@ class LiveFeatureExtractor:
 
         self._capture_thread.start()
         self._cleanup_thread.start()
+
+        time.sleep(startup_grace)
+        if self.capture_error is not None:
+            hint = ""
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                hint = (
+                    " Packet capture requires root — rerun with `sudo`, "
+                    "or use `python app.py --replay` for a capture-free demo."
+                )
+            raise RuntimeError(
+                f"Packet capture failed to start on interface "
+                f"{self.interface or 'default'}: {self.capture_error}.{hint}"
+            )
+
         print(f"Live capture started on interface: {self.interface or 'default'}")
 
     def stop(self):
