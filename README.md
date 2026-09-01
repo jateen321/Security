@@ -186,7 +186,7 @@ Linux (CPU only, Python 3.11):
 | `python -m ids.simulate` | ~5s | 10/15 scenarios detected |
 | `python -m ids.app --replay` | instant | dashboard populated, all five classes |
 | `sudo python -m ids.app` | instant | classifies real traffic off the wire |
-| `pytest -q` | ~10s | 28 tests pass |
+| `pytest -q` | ~5s | 28 tests pass (2 skip without the dataset) |
 | `ruff check .` | <1s | clean |
 
 Retraining is not required to run anything — the committed model covers the
