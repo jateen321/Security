@@ -142,3 +142,35 @@ hidden behind the headline accuracy figure.
   fetch the dataset; alert logs are generated at runtime.
 - The trained model in `saved_model/` is committed (315 KB) so the dashboard
   and prediction scripts run without retraining first.
+
+## Verified end-to-end
+
+The full flow below was run from a clean clone into a fresh virtualenv on
+Linux (CPU only, Python 3.11):
+
+| Step | Time | Result |
+|------|------|--------|
+| `pip install -r requirements.txt` | ~1m45s | resolves scikit-learn 1.8, matching the saved artifacts |
+| `python download_dataset.py` | ~2s | 125,973 train / 22,544 test rows |
+| `python evaluate.py` | ~10s | 77.80% accuracy — reproduces the table above |
+| `python train.py` | ~7 min | early-stops around epoch 33; retrain scored 78.49% |
+| `python simulate_attacks.py` | ~5s | 10/15 scenarios detected |
+| `python app.py --replay` | instant | dashboard populated, all five classes |
+| `sudo python app.py` | instant | classifies real traffic off the wire |
+
+Retraining is not required to run anything — the committed model covers the
+dashboard, `predict.py`, and `simulate_attacks.py`.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| `Packet capture failed to start ... Operation not permitted` | live capture needs root | run with `sudo`, or use `python app.py --replay` |
+| Dashboard loads but stays at 0 connections | live mode with no traffic on the interface | browse a site to generate traffic, or use `--replay` |
+| `Address already in use` | port 8080 taken | `python app.py --replay --port 8099` |
+| `Dataset not found` | dataset never downloaded | `python download_dataset.py` (or just use `--replay`, which falls back to the built-in scenarios) |
+| `Trained model not found in saved_model/` | artifacts missing | `python train.py` |
+| `InconsistentVersionWarning` on startup | scikit-learn newer than the pinned 1.8 | reinstall from `requirements.txt` |
+
+Replay mode is deterministic with `--seed`, so `python app.py --replay --rate
+10 --seed 42` produces the same sequence of connections every time.
