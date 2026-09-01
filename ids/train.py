@@ -8,7 +8,7 @@ Improvements over baseline:
   - Early stopping based on validation loss
 
 Usage:
-    python train.py
+    python -m ids.train
 
 Outputs:
     - Saved model  → saved_model/ids_model.pth
@@ -18,23 +18,20 @@ Outputs:
 import copy
 import os
 
+import matplotlib
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, TensorDataset
 from imblearn.over_sampling import SMOTE
+from torch.utils.data import DataLoader, TensorDataset
 
-import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from preprocess import load_and_preprocess
-from model import build_model
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_DIR = os.path.join(BASE_DIR, "saved_model")
-RESULTS_DIR = os.path.join(BASE_DIR, "results")
+from ids import paths
+from ids.model import build_model
+from ids.preprocess import load_and_preprocess
 
 # ── Hyperparameters ──────────────────────────────────────────────────
 EPOCHS = 80
@@ -253,7 +250,10 @@ def main():
         else:
             patience_counter += 1
             if patience_counter >= EARLY_STOP_PATIENCE:
-                print(f"\n  Early stopping at epoch {epoch} (no improvement for {EARLY_STOP_PATIENCE} epochs)")
+                print(
+                    f"\n  Early stopping at epoch {epoch} "
+                    f"(no improvement for {EARLY_STOP_PATIENCE} epochs)"
+                )
                 break
 
     # Restore best model
@@ -262,8 +262,8 @@ def main():
         print("  Restored best model weights.")
 
     # ── 6. Save model ────────────────────────────────────────────────
-    os.makedirs(MODEL_DIR, exist_ok=True)
-    model_path = os.path.join(MODEL_DIR, "ids_model.pth")
+    paths.ensure_dir(paths.MODEL_DIR)
+    model_path = paths.MODEL_FILE
     torch.save({
         "model_state_dict": model.state_dict(),
         "input_dim": input_dim,
@@ -272,8 +272,8 @@ def main():
     print(f"\nModel saved to {model_path}")
 
     # ── 7. Plot training history ─────────────────────────────────────
-    os.makedirs(RESULTS_DIR, exist_ok=True)
-    plot_path = os.path.join(RESULTS_DIR, "training_history.png")
+    paths.ensure_dir(paths.RESULTS_DIR)
+    plot_path = os.path.join(paths.RESULTS_DIR, "training_history.png")
     plot_history(history, plot_path)
 
     # ── 8. Quick test-set evaluation ─────────────────────────────────

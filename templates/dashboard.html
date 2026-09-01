@@ -23,8 +23,8 @@
                 </div>
             </div>
             <div class="header-right">
-                <span class="badge live-badge">
-                    <span class="live-dot"></span> MONITORING
+                <span class="badge live-badge" id="source-badge" title="Traffic source">
+                    <span class="live-dot"></span> <span id="source-label">MONITORING</span>
                 </span>
                 <span id="uptime" class="uptime">00:00:00</span>
                 <a href="/api/export" class="export-btn" title="Export CSV">Export</a>
@@ -288,6 +288,16 @@
         // ── Stats polling ──────────────────────────────────────────────
         function updateStats() {
             fetch('/api/stats').then(r => r.json()).then(data => {
+                // Say plainly whether this is live capture or a replay.
+                const badge = document.getElementById('source-badge');
+                const label = document.getElementById('source-label');
+                if (label && data.source_mode) {
+                    const isReplay = data.source_mode === 'replay';
+                    label.textContent = isReplay ? 'REPLAY (DEMO)' : 'LIVE CAPTURE';
+                    badge.classList.toggle('replay-badge', isReplay);
+                    badge.title = data.source_description || '';
+                }
+
                 document.getElementById('total-connections').textContent = data.total_connections.toLocaleString();
                 document.getElementById('attacks-detected').textContent = data.attacks_detected.toLocaleString();
                 document.getElementById('alert-rate').textContent = data.alert_rate + '%';

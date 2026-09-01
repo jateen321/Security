@@ -12,7 +12,6 @@ Architecture:
           → Linear(num_classes)
 """
 
-import torch
 import torch.nn as nn
 
 
@@ -64,7 +63,7 @@ def build_model(input_dim, num_classes):
 
 
 if __name__ == "__main__":
-    # Quick sanity check
+    # Quick sanity check: python -m ids.model
     m = build_model(input_dim=122, num_classes=5)
     print(m)
     total_params = sum(p.numel() for p in m.parameters())

@@ -17,6 +17,8 @@ import numpy as np
 import pandas as pd
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 
+from ids import paths
+
 # ── Column names for the NSL-KDD dataset (41 features + label + difficulty) ──
 COLUMN_NAMES = [
     "duration", "protocol_type", "service", "flag", "src_bytes", "dst_bytes",
@@ -33,6 +35,9 @@ COLUMN_NAMES = [
     "dst_host_rerror_rate", "dst_host_srv_rerror_rate",
     "label", "difficulty",
 ]
+
+# The 41 model features, in dataset order.
+FEATURE_NAMES = [c for c in COLUMN_NAMES if c not in ("label", "difficulty")]
 
 # ── Mapping of individual attack types to their category ──
 ATTACK_MAP = {
@@ -54,10 +59,6 @@ ATTACK_MAP = {
     "buffer_overflow": "U2R", "loadmodule": "U2R", "rootkit": "U2R",
     "perl": "U2R", "sqlattack": "U2R", "xterm": "U2R", "ps": "U2R",
 }
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, "data")
-ARTIFACTS_DIR = os.path.join(BASE_DIR, "saved_model")
 
 CATEGORICAL_COLS = ["protocol_type", "service", "flag"]
 
@@ -89,12 +90,12 @@ def load_and_preprocess():
     y_test  : np.ndarray  — one-hot encoded labels for testing
     """
     # ── 1. Load raw data ─────────────────────────────────────────────
-    train_path = os.path.join(DATA_DIR, "KDDTrain+.txt")
-    test_path = os.path.join(DATA_DIR, "KDDTest+.txt")
+    train_path = paths.TRAIN_FILE
+    test_path = paths.TEST_FILE
 
     if not os.path.exists(train_path) or not os.path.exists(test_path):
         raise FileNotFoundError(
-            "Dataset not found. Run `python download_dataset.py` first."
+            "Dataset not found. Run `python -m ids.dataset` first."
         )
 
     df_train = _load_raw(train_path)
@@ -138,15 +139,15 @@ def load_and_preprocess():
     y_test = np.eye(num_classes)[y_test_enc]
 
     # ── 7. Persist artifacts for inference ───────────────────────────
-    os.makedirs(ARTIFACTS_DIR, exist_ok=True)
-    with open(os.path.join(ARTIFACTS_DIR, "scaler.pkl"), "wb") as f:
+    paths.ensure_dir(paths.MODEL_DIR)
+    with open(paths.SCALER_FILE, "wb") as f:
         pickle.dump(scaler, f)
-    with open(os.path.join(ARTIFACTS_DIR, "label_encoder.pkl"), "wb") as f:
+    with open(paths.LABEL_ENCODER_FILE, "wb") as f:
         pickle.dump(label_encoder, f)
-    with open(os.path.join(ARTIFACTS_DIR, "feature_columns.pkl"), "wb") as f:
+    with open(paths.FEATURE_COLUMNS_FILE, "wb") as f:
         pickle.dump(list(df_train.columns), f)
 
-    print(f"Preprocessing complete.")
+    print("Preprocessing complete.")
     print(f"  Training samples : {X_train.shape[0]}")
     print(f"  Test samples     : {X_test.shape[0]}")
     print(f"  Feature dimension: {X_train.shape[1]}")

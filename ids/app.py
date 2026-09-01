@@ -1,112 +1,49 @@
 """
-Flask Web Application for the Live Intrusion Detection System.
+Flask web application for the live intrusion detection dashboard.
 
-Professional-grade features:
-  - Live packet capture with real-time classification
-  - Threat severity levels (Critical/High/Medium/Low/Info)
+Features:
+  - Live packet capture, or offline replay, with real-time classification
+  - Threat severity levels (Critical/High/Medium/Info)
   - MITRE ATT&CK technique mapping per attack class
-  - Alert logging to JSON-Lines file for audit trail
-  - SSE streaming to live dashboard
-  - Detailed stats and threat intelligence API
-  - CSV export of captured connections
+  - Alert logging to a JSON-Lines file for an audit trail
+  - SSE streaming to the dashboard
+  - Stats, threat-intelligence, and CSV export APIs
 
 Usage:
-    sudo venv/bin/python app.py            # live packet capture (needs root)
-    python app.py --replay                 # offline replay, no root needed
+    python -m ids.app --replay          # offline replay, no root needed
+    sudo venv/bin/python -m ids.app     # live packet capture (needs root)
 
 Then open http://localhost:8080 in your browser.
 """
 
 import argparse
-import os
-import json
-import time
-import pickle
-import threading
 import csv
 import io
-from datetime import datetime
+import json
+import os
+import threading
+import time
 from collections import defaultdict
+from datetime import datetime
 
-import numpy as np
-import pandas as pd
-import torch
-from flask import Flask, render_template, Response, jsonify, request
+from flask import Flask, Response, jsonify, render_template
 
-from model import build_model
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_DIR = os.path.join(BASE_DIR, "saved_model")
-LOGS_DIR = os.path.join(BASE_DIR, "logs")
+from ids import paths
+from ids.inference import Classifier
+from ids.threat_intel import MITRE_MAPPING, mitre_for, severity_for
 
 DEFAULT_PORT = 8080
 
-app = Flask(__name__)
+app = Flask(
+    __name__,
+    template_folder=paths.TEMPLATES_DIR,
+    static_folder=paths.STATIC_DIR,
+)
 
 # Traffic source description, surfaced via /api/stats so the dashboard can
 # state plainly whether it is showing live capture or a replay.
 source_info = {"mode": "live", "description": "live packet capture"}
 
-# ── Threat Intelligence Mapping ──────────────────────────────────────
-
-SEVERITY_MAP = {
-    "Normal": {"level": "INFO", "score": 0, "color": "#22c55e"},
-    "DoS":    {"level": "HIGH", "score": 8, "color": "#ef4444"},
-    "Probe":  {"level": "MEDIUM", "score": 5, "color": "#f97316"},
-    "R2L":    {"level": "CRITICAL", "score": 9, "color": "#dc2626"},
-    "U2R":    {"level": "CRITICAL", "score": 10, "color": "#7c2d12"},
-}
-
-MITRE_MAPPING = {
-    "DoS": {
-        "tactic": "Impact",
-        "technique": "T1499 - Endpoint Denial of Service",
-        "sub_techniques": [
-            "T1499.001 - OS Exhaustion Flood",
-            "T1499.002 - Service Exhaustion Flood",
-        ],
-        "description": "Adversary attempts to deny availability of a service by exhausting resources.",
-        "mitigation": "Rate limiting, traffic filtering, CDN/DDoS protection",
-    },
-    "Probe": {
-        "tactic": "Reconnaissance",
-        "technique": "T1046 - Network Service Discovery",
-        "sub_techniques": [
-            "T1595.001 - Scanning IP Blocks",
-            "T1595.002 - Vulnerability Scanning",
-        ],
-        "description": "Adversary probes network to discover services and vulnerabilities.",
-        "mitigation": "Network segmentation, IDS/IPS rules, honeypots",
-    },
-    "R2L": {
-        "tactic": "Initial Access",
-        "technique": "T1078 - Valid Accounts / T1110 - Brute Force",
-        "sub_techniques": [
-            "T1110.001 - Password Guessing",
-            "T1110.003 - Password Spraying",
-            "T1078.003 - Local Accounts",
-        ],
-        "description": "Adversary gains unauthorized remote access via credential attacks.",
-        "mitigation": "MFA, account lockout policies, credential monitoring",
-    },
-    "U2R": {
-        "tactic": "Privilege Escalation",
-        "technique": "T1068 - Exploitation for Privilege Escalation",
-        "sub_techniques": [
-            "T1068 - Buffer Overflow",
-            "T1548.001 - Setuid and Setgid",
-        ],
-        "description": "Adversary escalates from user to root/admin privileges.",
-        "mitigation": "Patch management, least privilege, application whitelisting",
-    },
-    "Normal": {
-        "tactic": "N/A",
-        "technique": "N/A",
-        "sub_techniques": [],
-        "description": "Legitimate network activity.",
-        "mitigation": "N/A",
-    },
-}
 
 # ── Shared state ─────────────────────────────────────────────────────
 stats = {
@@ -133,69 +70,14 @@ all_conn_lock = threading.Lock()
 
 def log_alert(entry):
     """Append an alert to the JSON-Lines log file."""
-    os.makedirs(LOGS_DIR, exist_ok=True)
+    paths.ensure_dir(paths.LOGS_DIR)
     date_str = datetime.now().strftime("%Y-%m-%d")
-    log_file = os.path.join(LOGS_DIR, f"alerts_{date_str}.jsonl")
+    log_file = os.path.join(paths.LOGS_DIR, f"alerts_{date_str}.jsonl")
     with open(log_file, "a") as f:
         f.write(json.dumps(entry) + "\n")
 
 
-# ── Load model and preprocessing artifacts ───────────────────────────
-
-def load_model_artifacts():
-    """Load the trained PyTorch model and preprocessing artifacts."""
-    checkpoint = torch.load(
-        os.path.join(MODEL_DIR, "ids_model.pth"),
-        map_location=torch.device("cpu"),
-        weights_only=False,
-    )
-    nn_model = build_model(checkpoint["input_dim"], checkpoint["num_classes"])
-    nn_model.load_state_dict(checkpoint["model_state_dict"])
-    nn_model.eval()
-
-    with open(os.path.join(MODEL_DIR, "scaler.pkl"), "rb") as f:
-        scaler = pickle.load(f)
-    with open(os.path.join(MODEL_DIR, "label_encoder.pkl"), "rb") as f:
-        label_encoder = pickle.load(f)
-    with open(os.path.join(MODEL_DIR, "feature_columns.pkl"), "rb") as f:
-        feature_columns = pickle.load(f)
-
-    return nn_model, scaler, label_encoder, feature_columns
-
-
-CATEGORICAL_COLS = ["protocol_type", "service", "flag"]
-
-
-def classify_connection(features, nn_model, scaler, label_encoder, feature_columns):
-    """Classify a single connection using extracted features."""
-    df = pd.DataFrame([features])
-    df = pd.get_dummies(df, columns=CATEGORICAL_COLS)
-
-    for col in feature_columns:
-        if col not in df.columns:
-            df[col] = 0
-    df = df[feature_columns]
-
-    X = scaler.transform(df.values.astype(np.float32))
-    X_tensor = torch.tensor(X, dtype=torch.float32)
-
-    with torch.no_grad():
-        logits = nn_model(X_tensor)
-        proba = torch.softmax(logits, dim=1).numpy()[0]
-
-    pred_idx = int(np.argmax(proba))
-    predicted_class = label_encoder.inverse_transform([pred_idx])[0]
-    confidence = float(proba[pred_idx])
-
-    all_proba = {
-        label_encoder.inverse_transform([i])[0]: round(float(proba[i]), 4)
-        for i in range(len(proba))
-    }
-
-    return predicted_class, confidence, all_proba
-
-
-def classification_worker(extractor, nn_model, scaler, label_encoder, feature_columns):
+def classification_worker(extractor, classifier):
     """Background thread: poll extractor for results, classify, and queue."""
     while True:
         results = extractor.get_pending_results()
@@ -203,12 +85,10 @@ def classification_worker(extractor, nn_model, scaler, label_encoder, feature_co
             features = result["features"]
             meta = result["meta"]
 
-            predicted_class, confidence, all_proba = classify_connection(
-                features, nn_model, scaler, label_encoder, feature_columns
-            )
+            predicted_class, confidence, all_proba = classifier.predict(features)
 
-            severity = SEVERITY_MAP.get(predicted_class, SEVERITY_MAP["Normal"])
-            mitre = MITRE_MAPPING.get(predicted_class, MITRE_MAPPING["Normal"])
+            severity = severity_for(predicted_class)
+            mitre = mitre_for(predicted_class) or MITRE_MAPPING["Normal"]
 
             entry = {
                 "id": stats["total_connections"] + 1,
@@ -335,7 +215,7 @@ def api_alert_detail(alert_id):
 @app.route("/api/mitre/<attack_class>")
 def api_mitre(attack_class):
     """Get MITRE ATT&CK mapping for an attack class."""
-    mitre = MITRE_MAPPING.get(attack_class)
+    mitre = mitre_for(attack_class)
     if mitre:
         return jsonify(mitre)
     return jsonify({"error": "Unknown class"}), 404
@@ -401,7 +281,7 @@ def parse_args():
 def build_source(args):
     """Create the traffic source — replay or live capture — and start it."""
     if args.replay:
-        from replay_source import ReplayFeatureExtractor
+        from ids.replay import ReplayFeatureExtractor
 
         print("Starting offline replay (no packet capture) ...")
         extractor = ReplayFeatureExtractor(rate=args.rate, seed=args.seed)
@@ -410,7 +290,7 @@ def build_source(args):
         source_info["description"] = f"replay of {extractor.source_name}"
         return extractor
 
-    from feature_extractor import LiveFeatureExtractor
+    from ids.capture import LiveFeatureExtractor
 
     print("Starting live packet capture ...")
     extractor = LiveFeatureExtractor(
@@ -434,30 +314,27 @@ def main():
 
     print("Loading trained model ...")
     try:
-        nn_model, scaler, label_encoder, feature_columns = load_model_artifacts()
-    except FileNotFoundError:
-        raise SystemExit(
-            "Trained model not found in saved_model/. "
-            "Run `python download_dataset.py && python train.py` first."
-        )
-    print(f"  Model loaded. Classes: {list(label_encoder.classes_)}")
+        classifier = Classifier.load()
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from exc
+    print(f"  Model loaded. Classes: {classifier.class_names}")
 
     try:
         extractor = build_source(args)
     except RuntimeError as exc:
-        raise SystemExit(f"\nERROR: {exc}")
+        raise SystemExit(f"\nERROR: {exc}") from exc
 
     stats["start_time"] = time.time()
-    os.makedirs(LOGS_DIR, exist_ok=True)
+    paths.ensure_dir(paths.LOGS_DIR)
 
     worker = threading.Thread(
         target=classification_worker,
-        args=(extractor, nn_model, scaler, label_encoder, feature_columns),
+        args=(extractor, classifier),
         daemon=True,
     )
     worker.start()
     print("Classification worker started.")
-    print(f"Alert logs: {LOGS_DIR}/")
+    print(f"Alert logs: {paths.LOGS_DIR}/")
 
     print(f"\n  Source:    {source_info['description']}")
     print(f"  Dashboard: http://localhost:{args.port}")

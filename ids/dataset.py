@@ -2,12 +2,15 @@
 Download the NSL-KDD dataset from a public GitHub mirror.
 
 Creates a data/ directory and downloads KDDTrain+.txt and KDDTest+.txt.
+
+Usage:
+    python -m ids.dataset
 """
 
 import os
 import urllib.request
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+from ids import paths
 
 FILES = {
     "KDDTrain+.txt": (
@@ -21,10 +24,10 @@ FILES = {
 
 def download_dataset():
     """Download NSL-KDD dataset files into the data/ directory."""
-    os.makedirs(DATA_DIR, exist_ok=True)
+    paths.ensure_dir(paths.DATA_DIR)
 
     for filename, url in FILES.items():
-        dest = os.path.join(DATA_DIR, filename)
+        dest = os.path.join(paths.DATA_DIR, filename)
         if os.path.exists(dest):
             print(f"[skip] {filename} already exists.")
             continue

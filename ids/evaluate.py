@@ -9,7 +9,7 @@ Produces detailed metrics including:
   - Precision-Recall curves per class
 
 Usage:
-    python evaluate.py
+    python -m ids.evaluate
 
 Outputs:
     - Classification report   → console
@@ -20,36 +20,31 @@ Outputs:
 """
 
 import os
-import pickle
 
+import matplotlib
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.metrics import (
     accuracy_score,
+    auc,
+    average_precision_score,
     classification_report,
     confusion_matrix,
+    precision_recall_curve,
     precision_recall_fscore_support,
     roc_curve,
-    auc,
-    precision_recall_curve,
-    average_precision_score,
 )
 
-from preprocess import load_and_preprocess
-from model import build_model
+from ids import paths
+from ids.inference import DEVICE, Classifier
+from ids.preprocess import load_and_preprocess
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_DIR = os.path.join(BASE_DIR, "saved_model")
-RESULTS_DIR = os.path.join(BASE_DIR, "results")
 BATCH_SIZE = 256
-
-DEVICE = torch.device("cpu")
 
 # Colors for per-class curves
 CLASS_COLORS = ["#E53935", "#1E88E5", "#43A047", "#FB8C00", "#8E24AA"]
@@ -186,23 +181,9 @@ def main():
     y_true = np.argmax(y_test, axis=1)
 
     # ── 2. Load model ────────────────────────────────────────────────
-    model_path = os.path.join(MODEL_DIR, "ids_model.pth")
-    if not os.path.exists(model_path):
-        raise FileNotFoundError(
-            "Trained model not found. Run `python train.py` first."
-        )
-
-    checkpoint = torch.load(model_path, map_location=DEVICE, weights_only=False)
-    model = build_model(checkpoint["input_dim"], checkpoint["num_classes"])
-    model.load_state_dict(checkpoint["model_state_dict"])
-    model.to(DEVICE)
-    model.eval()
-
-    # Load label encoder for class names
-    le_path = os.path.join(MODEL_DIR, "label_encoder.pkl")
-    with open(le_path, "rb") as f:
-        label_encoder = pickle.load(f)
-    class_names = list(label_encoder.classes_)
+    classifier = Classifier.load()
+    model = classifier.model
+    class_names = classifier.class_names
 
     # ── 3. Predict ───────────────────────────────────────────────────
     X_te = torch.tensor(X_test, dtype=torch.float32)
@@ -234,10 +215,16 @@ def main():
 
     print("Per-Class Metrics:")
     print("-" * 65)
-    print(f"  {'Class':>8s}  {'Precision':>10s}  {'Recall':>10s}  {'F1-Score':>10s}  {'Support':>8s}")
+    print(
+        f"  {'Class':>8s}  {'Precision':>10s}  {'Recall':>10s}  "
+        f"{'F1-Score':>10s}  {'Support':>8s}"
+    )
     print("-" * 65)
     for i, cls in enumerate(class_names):
-        print(f"  {cls:>8s}  {precision[i]:>10.4f}  {recall[i]:>10.4f}  {f1[i]:>10.4f}  {support[i]:>8d}")
+        print(
+            f"  {cls:>8s}  {precision[i]:>10.4f}  {recall[i]:>10.4f}  "
+            f"{f1[i]:>10.4f}  {support[i]:>8d}"
+        )
     print("-" * 65)
 
     w_prec = np.average(precision, weights=support)
@@ -251,17 +238,17 @@ def main():
     print(classification_report(y_true, y_pred, target_names=class_names, zero_division=0))
 
     # ── 5. Visualizations ────────────────────────────────────────────
-    os.makedirs(RESULTS_DIR, exist_ok=True)
+    paths.ensure_dir(paths.RESULTS_DIR)
     print("Saving visualizations:")
 
     plot_confusion_matrix(y_true, y_pred, class_names,
-                          os.path.join(RESULTS_DIR, "confusion_matrix.png"))
+                          os.path.join(paths.RESULTS_DIR, "confusion_matrix.png"))
     plot_precision_recall_bars(y_true, y_pred, class_names,
-                               os.path.join(RESULTS_DIR, "precision_recall.png"))
+                               os.path.join(paths.RESULTS_DIR, "precision_recall.png"))
     plot_roc_curves(y_true, y_proba, class_names,
-                    os.path.join(RESULTS_DIR, "roc_curves.png"))
+                    os.path.join(paths.RESULTS_DIR, "roc_curves.png"))
     plot_pr_curves(y_true, y_proba, class_names,
-                   os.path.join(RESULTS_DIR, "pr_curves.png"))
+                   os.path.join(paths.RESULTS_DIR, "pr_curves.png"))
 
 
 if __name__ == "__main__":

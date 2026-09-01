@@ -1,0 +1,15 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+    # Surfaces when scikit-learn drifts from the version that wrote the
+    # artifacts in saved_model/; requirements.txt caps it, so treat any
+    # occurrence as a real problem rather than noise.
+    "error::sklearn.exceptions.InconsistentVersionWarning",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]

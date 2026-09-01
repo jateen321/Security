@@ -91,6 +91,18 @@ body {
     gap: 14px;
 }
 
+/* Replay mode: visually distinct from live capture, so a screenshot or a
+   demo can never be mistaken for real captured traffic. */
+.live-badge.replay-badge {
+    background: rgba(249, 115, 22, 0.12);
+    border-color: rgba(249, 115, 22, 0.35);
+    color: var(--accent-orange, #f97316);
+}
+
+.live-badge.replay-badge .live-dot {
+    background: var(--accent-orange, #f97316);
+}
+
 .live-badge {
     display: flex;
     align-items: center;

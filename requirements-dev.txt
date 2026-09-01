@@ -1,0 +1,5 @@
+# Development dependencies (tests and linting).
+-r requirements.txt
+
+pytest>=8.0,<9
+ruff>=0.6,<1

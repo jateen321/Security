@@ -6,27 +6,34 @@ A deep learning approach to real-time network intrusion detection using **PyTorc
 
 ```
 Security/
+├── ids/                       # The package — all application code
+│   ├── paths.py               # Filesystem layout, resolved once
+│   ├── dataset.py             # NSL-KDD download
+│   ├── preprocess.py          # Preprocessing pipeline + label mapping
+│   ├── model.py               # Network architecture (BatchNorm)
+│   ├── train.py               # Training: SMOTE + early stopping
+│   ├── evaluate.py            # Evaluation + ROC/PR curves
+│   ├── inference.py           # Classifier: model loading + prediction
+│   ├── predict.py             # CLI for classifying one sample
+│   ├── threat_intel.py        # Severity tiers + MITRE ATT&CK mapping
+│   ├── capture.py             # Live packet capture + feature extraction
+│   ├── replay.py              # Offline traffic source for demos (no root)
+│   ├── simulate.py            # Attack scenario suite + detection report
+│   └── app.py                 # Flask web app with live dashboard
+├── tests/                     # pytest suite
+├── templates/dashboard.html   # Live monitoring dashboard
+├── static/style.css           # Dark cybersecurity theme
 ├── data/                      # Dataset (auto-downloaded, not in git)
 ├── saved_model/               # Trained model and preprocessing artifacts
 ├── results/                   # Evaluation plots (ROC, PR curves, etc.)
 ├── logs/                      # Alert logs (JSONL, auto-generated)
-├── templates/
-│   └── dashboard.html         # Live monitoring dashboard
-├── static/
-│   └── style.css              # Dark cybersecurity theme
-├── download_dataset.py        # Download NSL-KDD dataset
-├── preprocess.py              # Data preprocessing pipeline
-├── model.py                   # Neural network architecture (BatchNorm)
-├── train.py                   # Training with SMOTE + early stopping
-├── evaluate.py                # Evaluation + ROC/PR curves
-├── predict.py                 # Classify single samples
-├── feature_extractor.py       # Live packet capture + feature extraction
-├── replay_source.py           # Offline traffic source for demos (no root)
-├── simulate_attacks.py        # Attack scenario suite + detection report
-├── app.py                     # Flask web app with live dashboard
-├── requirements.txt           # Python dependencies
-└── README.md
+├── requirements.txt           # Pinned runtime dependencies
+└── requirements-dev.txt       # Tests and linting
 ```
+
+Every path that loads the model routes through `ids.inference.Classifier`, so
+the dashboard, `ids.predict`, and `ids.simulate` cannot drift apart from the
+numbers `ids.evaluate` reports.
 
 ## Quick Start
 
@@ -38,12 +45,15 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
+Dependency versions are capped — see the comments in `requirements.txt`,
+including how to install the much smaller CPU-only build of PyTorch.
+
 ### 2. Download dataset and train
 
 ```bash
-python download_dataset.py
-python train.py
-python evaluate.py
+python -m ids.dataset
+python -m ids.train
+python -m ids.evaluate
 ```
 
 ### 3. Launch the dashboard
@@ -53,14 +63,17 @@ connections through the live classification path. No root, no packet capture,
 deterministic:
 
 ```bash
-python app.py --replay              # ~3 connections/sec
-python app.py --replay --rate 10 --seed 42
+python -m ids.app --replay              # ~3 connections/sec
+python -m ids.app --replay --rate 10 --seed 42
 ```
+
+The dashboard header shows an amber **REPLAY (DEMO)** badge in this mode, so a
+replay can never be mistaken for real captured traffic.
 
 **Live capture** — classifies real traffic off the wire. Requires root:
 
 ```bash
-sudo venv/bin/python app.py
+sudo venv/bin/python -m ids.app
 ```
 
 Open **http://localhost:8080** in your browser (override with `--port`).
@@ -72,7 +85,7 @@ per-class detection rates to `results/simulation_report.json`. Runs in
 seconds and needs no dataset or capture:
 
 ```bash
-python simulate_attacks.py
+python -m ids.simulate
 ```
 
 ## Live Dashboard Features
@@ -138,10 +151,26 @@ hidden behind the headline accuracy figure.
 
 ## Notes
 
-- `data/` and `logs/` are not tracked in git — run `download_dataset.py` to
+- `data/` and `logs/` are not tracked in git — run `python -m ids.dataset` to
   fetch the dataset; alert logs are generated at runtime.
 - The trained model in `saved_model/` is committed (315 KB) so the dashboard
   and prediction scripts run without retraining first.
+- Tests that need the dataset skip cleanly on a fresh clone; the committed
+  model means the inference tests still run.
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q          # 28 tests
+ruff check .
+```
+
+CI runs both on every push, against Python 3.10 and 3.12.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
 
 ## Verified end-to-end
 
@@ -151,26 +180,28 @@ Linux (CPU only, Python 3.11):
 | Step | Time | Result |
 |------|------|--------|
 | `pip install -r requirements.txt` | ~1m45s | resolves scikit-learn 1.8, matching the saved artifacts |
-| `python download_dataset.py` | ~2s | 125,973 train / 22,544 test rows |
-| `python evaluate.py` | ~10s | 77.80% accuracy — reproduces the table above |
-| `python train.py` | ~7 min | early-stops around epoch 33; retrain scored 78.49% |
-| `python simulate_attacks.py` | ~5s | 10/15 scenarios detected |
-| `python app.py --replay` | instant | dashboard populated, all five classes |
-| `sudo python app.py` | instant | classifies real traffic off the wire |
+| `python -m ids.dataset` | ~2s | 125,973 train / 22,544 test rows |
+| `python -m ids.evaluate` | ~10s | 77.80% accuracy — reproduces the table above |
+| `python -m ids.train` | ~7 min | early-stops around epoch 33; retrain scored 78.49% |
+| `python -m ids.simulate` | ~5s | 10/15 scenarios detected |
+| `python -m ids.app --replay` | instant | dashboard populated, all five classes |
+| `sudo python -m ids.app` | instant | classifies real traffic off the wire |
+| `pytest -q` | ~10s | 28 tests pass |
+| `ruff check .` | <1s | clean |
 
 Retraining is not required to run anything — the committed model covers the
-dashboard, `predict.py`, and `simulate_attacks.py`.
+dashboard, `ids.predict`, and `ids.simulate`.
 
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| `Packet capture failed to start ... Operation not permitted` | live capture needs root | run with `sudo`, or use `python app.py --replay` |
+| `Packet capture failed to start ... Operation not permitted` | live capture needs root | run with `sudo`, or use `python -m ids.app --replay` |
 | Dashboard loads but stays at 0 connections | live mode with no traffic on the interface | browse a site to generate traffic, or use `--replay` |
-| `Address already in use` | port 8080 taken | `python app.py --replay --port 8099` |
-| `Dataset not found` | dataset never downloaded | `python download_dataset.py` (or just use `--replay`, which falls back to the built-in scenarios) |
-| `Trained model not found in saved_model/` | artifacts missing | `python train.py` |
+| `Address already in use` | port 8080 taken | `python -m ids.app --replay --port 8099` |
+| `Dataset not found` | dataset never downloaded | `python -m ids.dataset` (or just use `--replay`, which falls back to the built-in scenarios) |
+| `Trained model not found in saved_model/` | artifacts missing | `python -m ids.train` |
 | `InconsistentVersionWarning` on startup | scikit-learn newer than the pinned 1.8 | reinstall from `requirements.txt` |
 
-Replay mode is deterministic with `--seed`, so `python app.py --replay --rate
-10 --seed 42` produces the same sequence of connections every time.
+Replay mode is deterministic with `--seed`, so `python -m ids.app --replay
+--rate 10 --seed 42` produces the same sequence of connections every time.

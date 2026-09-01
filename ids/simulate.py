@@ -12,63 +12,16 @@ Attack scenarios:
   5. Normal — HTTP browsing, DNS lookup, SSH session
 
 Usage:
-    python simulate_attacks.py
+    python -m ids.simulate
 """
 
-import os
 import json
-import pickle
+import os
 from datetime import datetime
+from statistics import fmean
 
-import numpy as np
-import pandas as pd
-import torch
-
-from model import build_model
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_DIR = os.path.join(BASE_DIR, "saved_model")
-RESULTS_DIR = os.path.join(BASE_DIR, "results")
-CATEGORICAL_COLS = ["protocol_type", "service", "flag"]
-
-
-def load_artifacts():
-    checkpoint = torch.load(
-        os.path.join(MODEL_DIR, "ids_model.pth"),
-        map_location=torch.device("cpu"),
-        weights_only=False,
-    )
-    model = build_model(checkpoint["input_dim"], checkpoint["num_classes"])
-    model.load_state_dict(checkpoint["model_state_dict"])
-    model.eval()
-
-    with open(os.path.join(MODEL_DIR, "scaler.pkl"), "rb") as f:
-        scaler = pickle.load(f)
-    with open(os.path.join(MODEL_DIR, "label_encoder.pkl"), "rb") as f:
-        le = pickle.load(f)
-    with open(os.path.join(MODEL_DIR, "feature_columns.pkl"), "rb") as f:
-        fc = pickle.load(f)
-
-    return model, scaler, le, fc
-
-
-def classify(features, model, scaler, le, fc):
-    df = pd.DataFrame([features])
-    df = pd.get_dummies(df, columns=CATEGORICAL_COLS)
-    for col in fc:
-        if col not in df.columns:
-            df[col] = 0
-    df = df[fc]
-    X = scaler.transform(df.values.astype(np.float32))
-    with torch.no_grad():
-        logits = model(torch.tensor(X, dtype=torch.float32))
-        proba = torch.softmax(logits, dim=1).numpy()[0]
-    idx = int(np.argmax(proba))
-    return le.inverse_transform([idx])[0], float(proba[idx]), {
-        le.inverse_transform([i])[0]: round(float(proba[i]), 4)
-        for i in range(len(proba))
-    }
-
+from ids import paths
+from ids.inference import Classifier
 
 # ── Attack Scenarios ─────────────────────────────────────────────────
 
@@ -488,7 +441,7 @@ def main():
     print("  ATTACK SIMULATION & DETECTION EVALUATION")
     print("=" * 70)
 
-    model, scaler, le, fc = load_artifacts()
+    classifier = Classifier.load()
     scenarios = get_all_scenarios()
 
     results_by_class = {"DoS": [], "Probe": [], "R2L": [], "U2R": [], "Normal": []}
@@ -496,8 +449,8 @@ def main():
     total_tests = len(scenarios)
 
     print()
-    for name, expected, desc, features in scenarios:
-        predicted, confidence, probs = classify(features, model, scaler, le, fc)
+    for name, expected, _desc, features in scenarios:
+        predicted, confidence, probs = classifier.predict(features)
         correct = predicted == expected
         total_correct += int(correct)
 
@@ -534,7 +487,7 @@ def main():
         r = results_by_class[cls]
         n = len(r)
         detected = sum(1 for x in r if x["correct"])
-        avg_conf = np.mean([x["confidence"] for x in r]) if r else 0
+        avg_conf = fmean([x["confidence"] for x in r]) if r else 0
         rate = detected / n if n > 0 else 0
         icon = "OK" if rate == 1.0 else "!!"
         print(f"  {cls:>8s}  {n:>6d}  {detected:>9d}  {rate:>5.0%}  {avg_conf:>8.1%}  {icon}")
@@ -558,7 +511,7 @@ def main():
     print("=" * 70)
 
     # Save results
-    os.makedirs(RESULTS_DIR, exist_ok=True)
+    paths.ensure_dir(paths.RESULTS_DIR)
     report = {
         "timestamp": datetime.now().isoformat(),
         "total_tests": total_tests,
@@ -574,7 +527,7 @@ def main():
             for cls, r in results_by_class.items()
         },
     }
-    report_path = os.path.join(RESULTS_DIR, "simulation_report.json")
+    report_path = os.path.join(paths.RESULTS_DIR, "simulation_report.json")
     with open(report_path, "w") as f:
         json.dump(report, f, indent=2)
     print(f"  Report saved to {report_path}")

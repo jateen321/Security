@@ -11,8 +11,8 @@ It exposes the same interface as `LiveFeatureExtractor` — `start()`,
 interchangeably and the classification path is identical in both modes.
 
 Record source, in order of preference:
-  1. data/KDDTest+.txt   — real recorded connections, full attack variety
-  2. simulate_attacks.py — 15 hand-built scenarios, no dataset needed
+  1. data/KDDTest+.txt — real recorded connections, full attack variety
+  2. ids/simulate.py   — 15 hand-built scenarios, no dataset needed
 
 Source and destination addresses are not present in NSL-KDD, so they are
 synthesised: a stable pool of internal hosts, plus a distinct attacker
@@ -20,7 +20,7 @@ address per attack class, which keeps the dashboard's top-talker panels
 meaningful.
 
 Usage:
-    python app.py --replay
+    python -m ids.app --replay
 """
 
 import csv
@@ -30,13 +30,13 @@ import threading
 import time
 from collections import deque
 
-from preprocess import ATTACK_MAP, CATEGORICAL_COLS, COLUMN_NAMES
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, "data")
-
-# The 41 model features, in dataset order (label and difficulty excluded).
-FEATURE_NAMES = [c for c in COLUMN_NAMES if c not in ("label", "difficulty")]
+from ids import paths
+from ids.preprocess import (
+    ATTACK_MAP,
+    CATEGORICAL_COLS,
+    COLUMN_NAMES,
+    FEATURE_NAMES,
+)
 
 # Synthesised addressing. Attack traffic gets its own source per class so the
 # "top sources" panel tells a story instead of showing noise.
@@ -66,7 +66,7 @@ class ReplayFeatureExtractor:
         ----------
         dataset_path : str or None — NSL-KDD file to replay; defaults to
                        data/KDDTest+.txt, falling back to the built-in
-                       simulate_attacks.py scenarios when it is absent
+                       `ids.simulate` scenarios when it is absent
         rate         : float — connections emitted per second
         seed         : int or None — seed for reproducible replays
         shuffle      : bool — shuffle records before replaying
@@ -74,7 +74,7 @@ class ReplayFeatureExtractor:
         self.rate = max(rate, 0.1)
         self.rng = random.Random(seed)
         self.shuffle = shuffle
-        self.dataset_path = dataset_path or os.path.join(DATA_DIR, "KDDTest+.txt")
+        self.dataset_path = dataset_path or paths.TEST_FILE
 
         self.records, self.source_name = self._load_records()
 
@@ -95,7 +95,7 @@ class ReplayFeatureExtractor:
                 return records, f"{os.path.basename(self.dataset_path)} ({len(records)} records)"
 
         records = self._load_from_scenarios()
-        return records, f"simulate_attacks.py scenarios ({len(records)} records)"
+        return records, f"ids/simulate.py scenarios ({len(records)} records)"
 
     def _load_from_dataset(self, path):
         """Parse an NSL-KDD text file into feature dicts."""
@@ -104,7 +104,7 @@ class ReplayFeatureExtractor:
             for row in csv.reader(f):
                 if len(row) < len(COLUMN_NAMES) - 1:
                     continue
-                raw = dict(zip(COLUMN_NAMES, row))
+                raw = dict(zip(COLUMN_NAMES, row, strict=False))
                 features = {}
                 for name in FEATURE_NAMES:
                     value = raw[name]
@@ -121,7 +121,7 @@ class ReplayFeatureExtractor:
 
     def _load_from_scenarios(self):
         """Fall back to the hand-built scenarios when the dataset is absent."""
-        from simulate_attacks import get_all_scenarios
+        from ids.simulate import get_all_scenarios
 
         records = []
         for _name, expected, _description, features in get_all_scenarios():
@@ -182,8 +182,8 @@ class ReplayFeatureExtractor:
         """Start replaying in a background thread."""
         if not self.records:
             raise RuntimeError(
-                "No replay records available. Run `python download_dataset.py` "
-                "to fetch NSL-KDD, or check simulate_attacks.py."
+                "No replay records available. Run `python -m ids.dataset` "
+                "to fetch NSL-KDD, or check ids/simulate.py."
             )
 
         self.running = True

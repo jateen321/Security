@@ -14,11 +14,11 @@ Requires root/sudo for packet capture.
 """
 
 import os
-import time
 import threading
+import time
 from collections import defaultdict, deque
 
-from scapy.all import sniff, IP, TCP, UDP, ICMP, conf
+from scapy.all import ICMP, IP, TCP, UDP, conf, sniff
 
 # Suppress scapy warnings
 conf.verb = 0
@@ -537,7 +537,7 @@ class LiveFeatureExtractor:
             if hasattr(os, "geteuid") and os.geteuid() != 0:
                 hint = (
                     " Packet capture requires root — rerun with `sudo`, "
-                    "or use `python app.py --replay` for a capture-free demo."
+                    "or use `python -m ids.app --replay` for a capture-free demo."
                 )
             raise RuntimeError(
                 f"Packet capture failed to start on interface "
